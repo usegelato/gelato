@@ -400,11 +400,7 @@ fn apply(
 
     // 4. Integrate the new version; on failure put the old one back.
     let integrated = integrate(ctx, task, &file_names, cmd, &activity).and_then(|()| {
-        let previous_info = task
-            .previous
-            .as_ref()
-            .map(|p| p.info.clone())
-            .unwrap_or_default();
+        let previous_info = task.previous.as_ref().map_or_default(|p| p.info.clone());
         let info = InstallInfo {
             bucket: found.bucket.clone(),
             architecture: Some(task.arch.as_str().to_owned()),

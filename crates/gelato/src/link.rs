@@ -284,8 +284,7 @@ pub fn create_shim(layout: &Layout, name: &str, target: &Path, args: Option<&str
     let args = args.unwrap_or_default();
     let ext = target
         .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|e| e.to_string_lossy().to_ascii_lowercase());
     output::detail(format!("shim {name} -> {path}"));
     let with_ext = |e: &str| PathBuf::from(format!("{}.{e}", base.display()));
 
@@ -336,10 +335,7 @@ pub fn create_shim(layout: &Layout, name: &str, target: &Path, args: Option<&str
             )?;
         }
         "jar" => {
-            let dir = target
-                .parent()
-                .map(|d| d.display().to_string())
-                .unwrap_or_default();
+            let dir = target.parent().map_or_default(|d| d.display().to_string());
             std::fs::write(
                 with_ext("cmd"),
                 format!("@rem {path}\r\n@pushd {dir}\r\n@java -jar \"{path}\" {args} %*\r\n@popd"),

@@ -355,9 +355,8 @@ fn msiexec(archive: &Path, temp: &Path) -> Result<PathBuf> {
         .status()
         .context("can't run msiexec")?;
     if !status.success() {
-        let details = std::fs::read(&log)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
+        let details =
+            std::fs::read(&log).map_or_default(|b| String::from_utf8_lossy(&b).into_owned());
         bail!("msiexec failed ({status}){}", tail(&details));
     }
     let _ = std::fs::remove_file(&log);

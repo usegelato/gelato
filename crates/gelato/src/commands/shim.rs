@@ -40,7 +40,7 @@ fn rm(layout: &Layout, names: &[String]) -> Result<()> {
             .into_iter()
             .find_map(|f| shim_target(&f))
             .with_context(|| format!("no shim named '{name}'"))?;
-        let owner = target.parent().map(PathBuf::from).unwrap_or_default();
+        let owner = target.parent().map_or_default(PathBuf::from);
         remove_shim(layout, &name.to_lowercase(), &owner)?;
         output::info(format!("Removed shim {name}"));
     }

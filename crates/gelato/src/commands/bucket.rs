@@ -41,11 +41,8 @@ pub fn run(ctx: &Ctx, command: BucketCommand) -> Result<()> {
                     bucket
                         .url()
                         .unwrap_or_else(|| bucket.path.display().to_string()),
-                    bucket.updated().map(super::format_time).unwrap_or_default(),
-                    bucket
-                        .manifests()
-                        .map(|m| m.len().to_string())
-                        .unwrap_or_default(),
+                    bucket.updated().map_or_default(super::format_time),
+                    bucket.manifests().map_or_default(|m| m.len().to_string()),
                 ]);
             }
             super::table(&["Name", "Source", "Updated", "Manifests"], &rows);

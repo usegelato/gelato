@@ -11,10 +11,7 @@ pub fn run(ctx: &Ctx, query: Option<&str>) -> Result<()> {
         .into_iter()
         .filter(|app| pattern.as_ref().is_none_or(|p| p.is_match(&app.name)))
         .map(|app| {
-            let updated = app
-                .installed_at()
-                .map(super::format_time)
-                .unwrap_or_default();
+            let updated = app.installed_at().map_or_default(super::format_time);
             let info = if app.info.hold { "Held" } else { "" };
             vec![
                 app.name.clone(),
