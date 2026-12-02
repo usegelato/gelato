@@ -1,0 +1,107 @@
+//! `gelato update` replacing gelato itself from a (local) release. (Not named `selfupdate`:
+//! Windows asks for elevation to run an exe with "update" in its name.)
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::{Run, World, zip};
+use serde_json::json;
+
+fn asset_name() -> String {
+    let target = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    format!("gelato-{target}-pc-windows-msvc.zip")
+}
+
+/// A copy of gelato in its own folder, so it can replace itself.
+fn installed_copy(world: &World) -> PathBuf {
+    let dir = world.dir.path().join("gelato-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_gelato"), dir.join("gelato.exe")).unwrap();
+    std::fs::copy(common::ensure_shim_launcher(), dir.join("gelato-shim.exe")).unwrap();
+    dir
+}
+
+fn publish(world: &World, tag: &str, archive: Vec<u8>, digest: Option<String>) {
+    let (url, hash) = world.serve("/asset.zip", archive);
+    let digest = digest.unwrap_or(format!("sha256:{hash}"));
+    let release = json!({
+        "tag_name": tag,
+        "assets": [{ "name": asset_name(), "browser_download_url": url, "digest": digest }]
+    });
+    world
+        .server
+        .put("/release.json", release.to_string().into_bytes());
+}
+
+#[test]
+fn gelato_replaces_itself_with_a_newer_release() {
+    let world = World::new();
+    let dir = installed_copy(&world);
+    let exe = dir.join("gelato.exe");
+    publish(
+        &world,
+        "v99.0.0",
+        zip(&[("gelato.exe", b"new exe"), ("gelato-shim.exe", b"new shim")]),
+        None,
+    );
+
+    let run = Run::from(world.command(&exe, &["update"]).output().unwrap());
+    assert!(run.success, "{run}");
+    assert!(run.stderr.contains("99.0.0"), "{run}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new exe");
+    assert_eq!(
+        std::fs::read(dir.join("gelato-shim.exe")).unwrap(),
+        b"new shim"
+    );
+    assert!(
+        dir.join("gelato.exe.old").is_file(),
+        "the running exe was renamed aside"
+    );
+}
+
+#[test]
+fn a_bad_release_changes_nothing() {
+    let world = World::new();
+    let dir = installed_copy(&world);
+    let exe = dir.join("gelato.exe");
+    let original = std::fs::read(&exe).unwrap();
+    // A failed self-update is a warning: the buckets still get updated.
+    let update = || {
+        let run = Run::from(world.command(&exe, &["update"]).output().unwrap());
+        assert!(run.success, "{run}");
+        run.stderr
+    };
+
+    let archive = zip(&[("gelato.exe", b"new exe"), ("gelato-shim.exe", b"new shim")]);
+    let zeros = Some(format!("sha256:{}", "0".repeat(64)));
+    publish(&world, "v99.0.0", archive.clone(), zeros);
+    assert!(update().contains("hash check failed"));
+
+    let md5 = Some(format!("md5:{}", "0".repeat(32)));
+    publish(&world, "v99.0.0", archive, md5);
+    assert!(update().contains("unexpected digest type"));
+
+    publish(&world, "v99.0.0", zip(&[("gelato.exe", b"only one")]), None);
+    assert!(update().contains("lacks gelato-shim.exe"));
+
+    let release = json!({ "tag_name": "v99.0.0", "assets": [] });
+    world
+        .server
+        .put("/release.json", release.to_string().into_bytes());
+    assert!(update().contains("has no gelato-"));
+
+    world.server.put("/release.json", b"{not json".to_vec());
+    assert!(update().contains("can't check for a gelato update"));
+
+    assert_eq!(std::fs::read(&exe).unwrap(), original);
+    assert!(!dir.join("gelato.exe.old").exists());
+
+    // Not newer: nothing to do.
+    publish(&world, "v0.0.1", Vec::new(), None);
+    assert!(!update().contains("warning"));
+}

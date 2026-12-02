@@ -1,0 +1,957 @@
+//! Installing, updating and uninstalling apps.
+//!
+//! An install or update is a transaction on `apps\<app>`:
+//!
+//! ```text
+//! download + verify -> extract into .new -> (update: uninstall hooks, unlink old)
+//! -> rename current -> .old, .new -> current -> scripts, link -> delete .old
+//! ```
+//!
+//! `current` is a real directory whose path never changes, so shortcuts and taskbar pins keep
+//! working and no old versions pile up. Scripts always see `$dir` as that stable path. A
+//! failure after the swap puts the old version back.
+
+use std::collections::BTreeSet;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::ctx::Ctx;
+use crate::download::{self, Request};
+use crate::extract::{self, Helper};
+use crate::installed::{INFO_FILE, InstallInfo, Installed, MANIFEST_FILE, write_json};
+use crate::layout::{BACKUP, Layout, STAGING};
+use crate::link::{self, App};
+use crate::lookup::{self, Found};
+use crate::manifest::{Arch, Fields, Installer, Manifest};
+use crate::output::{self, Activity, Change};
+use crate::script;
+use crate::{cache, sys};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub use_cache: bool,
+    pub check_hash: bool,
+    pub independent: bool,
+    pub arch: Option<Arch>,
+}
+
+/// One app to install or update.
+pub struct Task {
+    pub found: Found,
+    pub arch: Arch,
+    pub previous: Option<Installed>,
+}
+
+impl Task {
+    fn fields(&self) -> Fields {
+        self.found.manifest.fields(self.arch)
+    }
+}
+
+/// Plans installing `queries` and their missing dependencies, dependencies first.
+pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<Vec<Task>> {
+    let mut planner = Planner {
+        ctx,
+        options,
+        tasks: Vec::new(),
+        visiting: Vec::new(),
+    };
+    for query in queries {
+        let found = lookup::find(ctx, query)?;
+        if let Some(installed) = Installed::read(&ctx.layout, &found.name)? {
+            output::warn(format!(
+                "'{}' ({}) is already installed; use `gelato update {}` to update it",
+                installed.name,
+                installed.version(),
+                installed.name
+            ));
+            continue;
+        }
+        planner.add(found, None)?;
+    }
+    Ok(planner.tasks)
+}
+
+/// Plans an update of an installed app (plus any dependencies it now lacks).
+pub fn plan_update(
+    ctx: &Ctx,
+    previous: Installed,
+    found: Found,
+    options: Options,
+) -> Result<Vec<Task>> {
+    let mut planner = Planner {
+        ctx,
+        options,
+        tasks: Vec::new(),
+        visiting: Vec::new(),
+    };
+    planner.add(found, Some(previous))?;
+    Ok(planner.tasks)
+}
+
+struct Planner<'a> {
+    ctx: &'a Ctx,
+    options: Options,
+    tasks: Vec<Task>,
+    visiting: Vec<String>,
+}
+
+impl Planner<'_> {
+    fn add(&mut self, found: Found, previous: Option<Installed>) -> Result<()> {
+        let key = found.name.to_ascii_lowercase();
+        if self
+            .tasks
+            .iter()
+            .any(|t| t.found.name.eq_ignore_ascii_case(&key))
+        {
+            return Ok(());
+        }
+        ensure!(
+            !self.visiting.contains(&key),
+            "circular dependency on '{}'",
+            found.name
+        );
+        // An update keeps the architecture the app was installed with.
+        let preferred = match previous.as_ref().and_then(|p| p.info.arch()) {
+            Some(arch) if self.options.arch.is_none() => arch,
+            _ => self.ctx.arch(self.options.arch)?,
+        };
+        let arch = found
+            .manifest
+            .supported_arch(preferred)
+            .with_context(|| format!("'{}' doesn't support {preferred}", found.name))?;
+
+        if !self.options.independent {
+            self.visiting.push(key);
+            for dependency in dependencies(&self.ctx.layout, &found.manifest, arch)? {
+                let dep = lookup::find(self.ctx, &dependency)?;
+                if Installed::read(&self.ctx.layout, &dep.name)?.is_none() {
+                    self.add(dep, None)?;
+                }
+            }
+            self.visiting.pop();
+        }
+        self.tasks.push(Task {
+            found,
+            arch,
+            previous,
+        });
+        Ok(())
+    }
+}
+
+/// `depends` plus the helper apps the manifest's archives and scripts need.
+pub fn dependencies(layout: &Layout, manifest: &Manifest, arch: Arch) -> Result<Vec<String>> {
+    let fields = manifest.fields(arch);
+    let scripts = fields.scripts();
+    let mut helpers = BTreeSet::new();
+    for download in fields.downloads()? {
+        if let Some(helper) = extract::method(&download.file_name, manifest.innosetup)
+            .and_then(extract::Method::helper)
+        {
+            helpers.insert(helper.app());
+        }
+    }
+    for (call, helper) in [
+        ("Expand-7zipArchive", Helper::SevenZip),
+        ("Expand-InnoArchive", Helper::Innounp),
+        ("Expand-DarkArchive", Helper::Dark),
+    ] {
+        if scripts
+            .to_ascii_lowercase()
+            .contains(&call.to_ascii_lowercase())
+        {
+            helpers.insert(helper.app());
+        }
+    }
+    let installed_helpers = [Helper::SevenZip, Helper::Innounp, Helper::Dark]
+        .into_iter()
+        .filter(|h| h.path(layout).is_some())
+        .map(Helper::app)
+        .collect::<Vec<_>>();
+    let mut deps: Vec<String> = helpers
+        .into_iter()
+        .filter(|h| !installed_helpers.contains(h))
+        .map(str::to_owned)
+        .collect();
+    deps.extend(manifest.depends.iter().cloned());
+    Ok(deps)
+}
+
+/// Downloads everything, then installs or updates each task in order.
+/// Returns how many tasks succeeded; failures are reported as they happen.
+pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
+    if tasks.is_empty() {
+        return Ok(0);
+    }
+    let start = Instant::now();
+    let mut approved = Vec::new();
+    for task in tasks {
+        match approve_scripts(
+            &task.found,
+            &task.fields(),
+            task.previous.as_ref().map(|p| &p.info),
+        ) {
+            Ok(digest) => approved.push((task, digest)),
+            Err(err) => output::error(&err.context(format!("skipping '{}'", task.found.name))),
+        }
+    }
+
+    let requests: Vec<Request> = approved
+        .iter()
+        .map(|(task, _)| {
+            Ok(task
+                .fields()
+                .downloads()?
+                .into_iter()
+                .map(|download| Request {
+                    app: task.found.name.clone(),
+                    version: task.found.manifest.version.clone(),
+                    download,
+                    cookies: task.found.manifest.cookie.clone(),
+                }))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    let download_options = download::Options {
+        use_cache: options.use_cache,
+        check_hash: options.check_hash,
+    };
+    let paths = download::fetch(ctx.http()?, &ctx.layout.cache, &requests, download_options)?;
+
+    let mut paths = paths.into_iter();
+    let mut done = Vec::new();
+    for (task, approved_scripts) in approved {
+        let count = task.fields().url.len();
+        let files: Vec<PathBuf> = paths.by_ref().take(count).collect();
+        let name = task.found.name.clone();
+        let verb = if task.previous.is_some() {
+            "update"
+        } else {
+            "install"
+        };
+        match apply(ctx, &task, &files, options, approved_scripts) {
+            Ok(()) => done.push(task),
+            Err(err) => {
+                // A failed first install leaves an empty folder behind; it holds nothing.
+                if task.previous.is_none() {
+                    let _ = std::fs::remove_dir(ctx.layout.app(&name));
+                }
+                output::error(&err.context(format!("failed to {verb} '{name}'")));
+            }
+        }
+    }
+
+    let (updated, installed): (Vec<&Task>, Vec<&Task>) =
+        done.iter().partition(|t| t.previous.is_some());
+    if !installed.is_empty() {
+        output::summary(
+            format!("Installed {}", output::count(installed.len(), "app")),
+            start.elapsed(),
+        );
+    }
+    if !updated.is_empty() {
+        output::summary(
+            format!("Updated {}", output::count(updated.len(), "app")),
+            start.elapsed(),
+        );
+    }
+    for task in &done {
+        let version = &task.found.manifest.version;
+        match &task.previous {
+            Some(previous) => output::change(
+                &Change::Updated,
+                &task.found.name,
+                format!("{} -> {version}", previous.version()),
+            ),
+            None => output::change(&Change::Added, &task.found.name, version),
+        }
+    }
+    for task in &done {
+        show_notes(ctx, task);
+    }
+    show_suggestions(ctx, &done);
+    Ok(done.len())
+}
+
+/// Asks before running scripts from outside Scoop's known buckets. Returns the digest of the
+/// approved scripts, to record so an update with the same scripts doesn't ask again.
+fn approve_scripts(
+    found: &Found,
+    fields: &Fields,
+    previous: Option<&InstallInfo>,
+) -> Result<Option<String>> {
+    let scripts = fields.scripts();
+    if scripts.is_empty() || found.trusted {
+        return Ok(None);
+    }
+    let digest = script::digest(&scripts);
+    if previous.and_then(|p| p.approved_scripts.as_deref()) == Some(digest.as_str()) {
+        return Ok(Some(digest));
+    }
+    let source = found
+        .bucket
+        .as_deref()
+        .or(found.url.as_deref())
+        .unwrap_or("an unknown source");
+    let listing = scripts
+        .lines()
+        .map(|line| format!("    {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    output::warn(format!(
+        "'{}' from {source} runs PowerShell scripts during install or uninstall:\n{listing}",
+        found.name
+    ));
+    ensure!(
+        std::io::stdin().is_terminal(),
+        "refusing to run unreviewed scripts without a terminal to ask on"
+    );
+    ensure!(
+        output::confirm("Run these scripts?")?,
+        "scripts not approved"
+    );
+    Ok(Some(digest))
+}
+
+/// Installs or updates one app whose downloads are in `files` (cache paths, in URL order).
+fn apply(
+    ctx: &Ctx,
+    task: &Task,
+    files: &[PathBuf],
+    options: Options,
+    approved_scripts: Option<String>,
+) -> Result<()> {
+    let layout = &ctx.layout;
+    let found = &task.found;
+    let name = found.name.as_str();
+    let app_dir = layout.app(name);
+    let current = layout.current(name);
+    let staging = app_dir.join(STAGING);
+    recover(layout, name)?;
+
+    let fields = task.fields();
+    let downloads = fields.downloads()?;
+    let file_names: Vec<String> = downloads.iter().map(|d| d.file_name.clone()).collect();
+    let verb = if task.previous.is_some() {
+        "Updating"
+    } else {
+        "Installing"
+    };
+    output::detail(format!(
+        "{verb} {name} {} [{}]",
+        found.manifest.version, task.arch
+    ));
+    let activity = output::activity(format!("{name} {}", found.manifest.version));
+
+    // Fail early: an update can't replace a running app (checked again before the swap).
+    if task.previous.is_some() {
+        ensure_not_running(layout, name)?;
+    }
+
+    // 1. Stage the new version next to the old one.
+    if let Err(err) = stage(
+        layout,
+        &staging,
+        task,
+        files,
+        &file_names,
+        options.use_cache,
+        &activity,
+    ) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    // 2. Take the old version out of the system.
+    let cmd = if task.previous.is_some() {
+        "update"
+    } else {
+        "install"
+    };
+    if let Some(previous) = &task.previous {
+        let result = ensure_not_running(layout, name)
+            .and_then(|()| uninstall_hooks_and_unlink(ctx, previous, "update", &activity));
+        if let Err(err) = result {
+            relink(ctx, previous);
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+    }
+
+    // 3. Swap. A crash between the two renames is repaired by `recover` next time.
+    let backup = app_dir.join(BACKUP);
+    if std::fs::symlink_metadata(&current).is_ok()
+        && let Err(err) = std::fs::rename(&current, &backup)
+    {
+        if let Some(previous) = &task.previous {
+            relink(ctx, previous);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(in_use_error(layout, name, err.into()));
+    }
+    std::fs::rename(&staging, &current).context("can't move the new version into place")?;
+
+    // 4. Integrate the new version; on failure put the old one back.
+    let integrated = integrate(ctx, task, &file_names, cmd, &activity).and_then(|()| {
+        let previous_info = task
+            .previous
+            .as_ref()
+            .map(|p| p.info.clone())
+            .unwrap_or_default();
+        let info = InstallInfo {
+            bucket: found.bucket.clone(),
+            architecture: Some(task.arch.as_str().to_owned()),
+            url: found.url.clone(),
+            approved_scripts,
+            ..previous_info
+        };
+        std::fs::write(current.join(MANIFEST_FILE), &found.json)?;
+        write_json(&current.join(INFO_FILE), &info)
+    });
+    if let Err(err) = integrated {
+        return Err(roll_back(ctx, task, err));
+    }
+
+    // 5. Tidy up: the old version, Scoop's version folders, outdated downloads.
+    if task.previous.is_some() {
+        activity.step("removing the old version");
+    }
+    remove_all_but_current(&app_dir)?;
+    cache::prune(
+        &layout.cache,
+        name,
+        options.use_cache.then_some(found.manifest.version.as_str()),
+    )?;
+    Ok(())
+}
+
+/// Undoes a failed integration: removes the new version and puts the previous one back.
+fn roll_back(ctx: &Ctx, task: &Task, err: anyhow::Error) -> anyhow::Error {
+    let layout = &ctx.layout;
+    let name = task.found.name.as_str();
+    let current = layout.current(name);
+    let app = App {
+        layout,
+        name,
+        manifest: &task.found.manifest,
+        arch: task.arch,
+        dir: &current,
+    };
+    let _ = app.unlink();
+    let _ = std::fs::remove_dir_all(&current);
+    if let Some(previous) = &task.previous
+        && std::fs::rename(layout.app(name).join(BACKUP), &current).is_ok()
+    {
+        relink(ctx, previous);
+        return err.context(format!("rolled back to {name} {}", previous.version()));
+    }
+    err
+}
+
+/// Copies (or links) the downloads into `.new` and extracts them there.
+fn stage(
+    layout: &Layout,
+    staging: &Path,
+    task: &Task,
+    files: &[PathBuf],
+    file_names: &[String],
+    use_cache: bool,
+    activity: &Activity,
+) -> Result<()> {
+    if staging.exists() {
+        std::fs::remove_dir_all(staging)?;
+    }
+    std::fs::create_dir_all(staging)?;
+    for (cached, file_name) in files.iter().zip(file_names) {
+        let target = staging.join(file_name);
+        if use_cache {
+            if std::fs::hard_link(cached, &target).is_err() {
+                std::fs::copy(cached, &target)
+                    .with_context(|| format!("can't copy {}", cached.display()))?;
+            }
+        } else {
+            std::fs::rename(cached, &target)
+                .or_else(|_| std::fs::copy(cached, &target).map(|_| ()))?;
+        }
+    }
+    let fields = task.fields();
+    let mut archive_index = 0;
+    for file_name in file_names {
+        let Some(method) = extract::method(file_name, task.found.manifest.innosetup) else {
+            continue;
+        };
+        let extract_to = fields
+            .extract_to
+            .get(archive_index)
+            .map_or("", String::as_str);
+        let dest = extract::safe_join(staging, extract_to)?;
+        let extract_dir = fields.extract_dir.get(archive_index).map(String::as_str);
+        activity.step(format!("extracting {file_name}"));
+        let progress = |done, total| activity.items(done, total);
+        extract::extract(
+            layout,
+            method,
+            &staging.join(file_name),
+            &dest,
+            extract_dir,
+            &progress,
+        )?;
+        archive_index += 1;
+    }
+    Ok(())
+}
+
+/// Runs the install hooks and links the app, with `$dir` = `current`.
+fn integrate(
+    ctx: &Ctx,
+    task: &Task,
+    file_names: &[String],
+    cmd: &str,
+    activity: &Activity,
+) -> Result<()> {
+    let layout = &ctx.layout;
+    let found = &task.found;
+    let dir = layout.current(&found.name);
+    let fields = task.fields();
+    let cx = script::Context {
+        layout,
+        app: &found.name,
+        version: &found.manifest.version,
+        dir: &dir,
+        arch: task.arch,
+        bucket: found.bucket.as_deref(),
+        cmd,
+        manifest_json: &found.json,
+        file_names,
+    };
+    let app = App {
+        layout,
+        name: &found.name,
+        manifest: &found.manifest,
+        arch: task.arch,
+        dir: &dir,
+    };
+    hook(activity, "pre_install", &fields.pre_install, &cx)?;
+    if let Some(installer) = &fields.installer {
+        run_installer(activity, &app, installer, file_names.first(), false)?;
+        hook(activity, "installer", &installer.script, &cx)?;
+    }
+    activity.step("linking");
+    app.link()?;
+    hook(activity, "post_install", &fields.post_install, &cx)?;
+    Ok(())
+}
+
+/// Removes an installed app: hooks, links, files, and with `purge` its persisted data.
+pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool) -> Result<()> {
+    let layout = &ctx.layout;
+    ensure_not_running(layout, &app.name)?;
+    let activity = output::activity(format!("{} {}", app.name, app.version()));
+    uninstall_hooks_and_unlink(ctx, app, "uninstall", &activity)?;
+    let app_dir = layout.app(&app.name);
+    activity.step("removing files");
+    std::fs::remove_dir_all(&app_dir).map_err(|err| in_use_error(layout, &app.name, err.into()))?;
+    let arch = app.info.arch().unwrap_or_else(Arch::system);
+    let fields = app.manifest.fields(arch);
+    hand_over_commands(layout, &fields.bins().unwrap_or_default());
+    let cx = script_context(layout, app, arch, "uninstall");
+    hook(&activity, "post_uninstall", &fields.post_uninstall, &cx)?;
+    if purge {
+        let persist = layout.persist(&app.name);
+        if persist.exists() {
+            std::fs::remove_dir_all(&persist)
+                .with_context(|| format!("can't remove {}", persist.display()))?;
+        }
+    }
+    cache::prune(&layout.cache, &app.name, None)?;
+    Ok(())
+}
+
+/// Points the commands an uninstalled app provided at another installed app that provides
+/// them too, as Scoop does. A failure only costs the shim, so it is a warning.
+fn hand_over_commands(layout: &Layout, bins: &[crate::manifest::Bin]) {
+    for bin in bins {
+        let name = bin.name.to_lowercase();
+        if link::shim_exists(layout, &name) {
+            continue;
+        }
+        let Ok(providers) = link::providers(layout, &name) else {
+            continue;
+        };
+        if let Some(next) = providers.first() {
+            match link::shim_provider(layout, next, &name) {
+                Ok(target) => output::info(format!("'{name}' now runs {}'s {target}", next.name)),
+                Err(err) => output::warn(format!("can't point '{name}' at {}: {err:#}", next.name)),
+            }
+        }
+    }
+}
+
+/// The uninstall half shared by updates and uninstalls: `pre_uninstall`, the uninstaller,
+/// unlinking. (`post_uninstall` runs once the files are gone.)
+fn uninstall_hooks_and_unlink(
+    ctx: &Ctx,
+    app: &Installed,
+    cmd: &str,
+    activity: &Activity,
+) -> Result<()> {
+    let layout = &ctx.layout;
+    let arch = app.info.arch().unwrap_or_else(Arch::system);
+    let fields = app.manifest.fields(arch);
+    if fields.has_scripts()
+        && app
+            .info
+            .bucket
+            .as_deref()
+            .is_none_or(|b| !is_trusted_bucket(ctx, b))
+    {
+        let found = found_for_installed(app);
+        approve_scripts(&found, &fields, Some(&app.info))?;
+    }
+    let cx = script_context(layout, app, arch, cmd);
+    hook(activity, "pre_uninstall", &fields.pre_uninstall, &cx)?;
+    let linked = App {
+        layout,
+        name: &app.name,
+        manifest: &app.manifest,
+        arch,
+        dir: &app.dir,
+    };
+    if let Some(uninstaller) = &fields.uninstaller {
+        run_installer(activity, &linked, uninstaller, None, true)?;
+        hook(activity, "uninstaller", &uninstaller.script, &cx)?;
+    }
+    activity.step("unlinking");
+    linked.unlink()?;
+    if cmd == "update" {
+        hook(activity, "post_uninstall", &fields.post_uninstall, &cx)?;
+    }
+    Ok(())
+}
+
+/// Runs a hook's script lines, naming the hook on the activity line.
+fn hook(activity: &Activity, name: &str, lines: &[String], cx: &script::Context<'_>) -> Result<()> {
+    if !lines.is_empty() {
+        activity.step(format!("running {name} script"));
+    }
+    script::run(name, lines, cx)
+}
+
+fn script_context<'a>(
+    layout: &'a Layout,
+    app: &'a Installed,
+    arch: Arch,
+    cmd: &'a str,
+) -> script::Context<'a> {
+    script::Context {
+        layout,
+        app: &app.name,
+        version: app.version(),
+        dir: &app.dir,
+        arch,
+        bucket: app.info.bucket.as_deref(),
+        cmd,
+        manifest_json: &app.json,
+        file_names: &[],
+    }
+}
+
+fn found_for_installed(app: &Installed) -> Found {
+    Found {
+        name: app.name.clone(),
+        bucket: app.info.bucket.clone(),
+        url: app.info.url.clone(),
+        manifest: app.manifest.clone(),
+        json: app.json.clone(),
+        trusted: false,
+    }
+}
+
+fn is_trusted_bucket(ctx: &Ctx, name: &str) -> bool {
+    crate::bucket::Bucket::find(&ctx.layout, name)
+        .ok()
+        .flatten()
+        .is_some_and(|b| ctx.trusts(&b))
+}
+
+/// Best-effort re-linking of a version that is being restored.
+fn relink(ctx: &Ctx, app: &Installed) {
+    let arch = app.info.arch().unwrap_or_else(Arch::system);
+    let linked = App {
+        layout: &ctx.layout,
+        name: &app.name,
+        manifest: &app.manifest,
+        arch,
+        dir: &app.dir,
+    };
+    if let Err(err) = linked.link() {
+        output::warn(format!("couldn't fully restore '{}': {err:#}", app.name));
+    }
+}
+
+/// Runs `installer.file`/`uninstaller.file` with its `args`, like Scoop's `Invoke-Installer`.
+fn run_installer(
+    activity: &Activity,
+    app: &App<'_>,
+    installer: &Installer,
+    first_download: Option<&String>,
+    uninstall: bool,
+) -> Result<()> {
+    if installer.file.is_none() && installer.args.is_empty() {
+        return Ok(());
+    }
+    let file = installer
+        .file
+        .as_ref()
+        .or(first_download)
+        .context("the manifest's installer names no file")?;
+    let program = extract::safe_join(app.dir, file)
+        .context("the installer must be inside the app directory")?;
+    ensure!(
+        program.is_file(),
+        "installer {} is missing",
+        program.display()
+    );
+    let args: Vec<String> = installer.args.iter().map(|a| app.substitute(a)).collect();
+    let kind = if uninstall {
+        "uninstaller"
+    } else {
+        "installer"
+    };
+    activity.step(format!("running the {kind}"));
+    let mut command = if program
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+    {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&program);
+        c
+    } else {
+        Command::new(&program)
+    };
+    for arg in &args {
+        // NSIS reads `/D=` raw: quoting a path with spaces would break it.
+        if arg.starts_with("/D=") {
+            std::os::windows::process::CommandExt::raw_arg(&mut command, arg);
+        } else {
+            command.arg(arg);
+        }
+    }
+    let status = script::run_showing_output(&mut command, &format!("{kind} for {}", app.name))
+        .with_context(|| format!("can't run {}", program.display()))?;
+    ensure!(status.success(), "{} failed ({status})", program.display());
+    if !uninstall && !installer.keep {
+        let _ = std::fs::remove_file(&program);
+    }
+    Ok(())
+}
+
+/// Refuses to touch an app while one of its programs runs.
+fn ensure_not_running(layout: &Layout, name: &str) -> Result<()> {
+    let running = sys::processes_under(&layout.app(name))?;
+    if running.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = running
+        .iter()
+        .map(|(pid, path)| format!("  {} (pid {pid})", path.display()))
+        .collect();
+    bail!(
+        "'{name}' is running; close it and try again:\n{}",
+        list.join("\n")
+    )
+}
+
+fn in_use_error(layout: &Layout, name: &str, err: anyhow::Error) -> anyhow::Error {
+    let hint = sys::processes_under(&layout.app(name))
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map_or_else(
+            || {
+                ": a file in it is in use (close the app, or Explorer windows showing it)"
+                    .to_owned()
+            },
+            |p| {
+                let list: Vec<String> = p
+                    .iter()
+                    .map(|(pid, path)| format!("  {} (pid {pid})", path.display()))
+                    .collect();
+                format!(": in use by\n{}", list.join("\n"))
+            },
+        );
+    err.context(format!("can't replace '{name}'{hint}"))
+}
+
+/// Repairs an interrupted transaction: restores `.old` if `current` is missing, drops leftovers.
+fn recover(layout: &Layout, name: &str) -> Result<()> {
+    let app_dir = layout.app(name);
+    let current = layout.current(name);
+    let backup = app_dir.join(BACKUP);
+    if backup.exists() && !current.exists() {
+        std::fs::rename(&backup, &current).context("can't restore the previous version")?;
+    }
+    for leftover in [app_dir.join(STAGING), backup] {
+        if leftover.exists() || std::fs::symlink_metadata(&leftover).is_ok() {
+            std::fs::remove_dir_all(&leftover)
+                .with_context(|| format!("can't remove {}", leftover.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Brings `apps\<app>` to gelato's shape: finishes an interrupted transaction, turns Scoop's
+/// `current` junction into the real directory (shims and shortcuts already point at
+/// `current`, so nothing else changes) and deletes old versions.
+pub fn tidy(layout: &Layout, name: &str) -> Result<()> {
+    recover(layout, name)?;
+    let current = layout.current(name);
+    if std::fs::symlink_metadata(&current).is_ok_and(|m| m.is_symlink())
+        || junction::exists(&current).unwrap_or(false)
+    {
+        let target = junction::get_target(&current)
+            .with_context(|| format!("can't read {}", current.display()))?;
+        // A version folder of this app, nothing else: the rename below moves it.
+        ensure!(
+            crate::link::is_within(&target, &layout.app(name)) && target.exists(),
+            "{} points outside the app's folder",
+            current.display()
+        );
+        ensure_not_running(layout, name)?;
+        junction::delete(&current)?;
+        std::fs::remove_dir(&current)?;
+        if let Err(err) = std::fs::rename(&target, &current) {
+            junction::create(&target, &current)?;
+            return Err(in_use_error(layout, name, err.into()));
+        }
+    }
+    remove_all_but_current(&layout.app(name))
+}
+
+/// Deletes everything in `apps\<app>` but `current`: `.old` and Scoop's version folders.
+fn remove_all_but_current(app_dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(app_dir)? {
+        let entry = entry?;
+        if entry.file_name() == "current" {
+            continue;
+        }
+        let path = entry.path();
+        let result = if entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(err) = result {
+            output::warn(format!("couldn't remove {}: {err}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn show_notes(ctx: &Ctx, task: &Task) {
+    if task.found.manifest.notes.is_empty() || output::quiet() {
+        return;
+    }
+    let dir = ctx.layout.current(&task.found.name);
+    let app = App {
+        layout: &ctx.layout,
+        name: &task.found.name,
+        manifest: &task.found.manifest,
+        arch: task.arch,
+        dir: &dir,
+    };
+    output::info(format!("\nNotes for {}:", task.found.name));
+    for line in task.found.manifest.notes.iter() {
+        output::info(format!("  {}", app.substitute(line)));
+    }
+}
+
+fn show_suggestions(ctx: &Ctx, done: &[Task]) {
+    let installed: Vec<String> = Installed::all(&ctx.layout)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.name.to_ascii_lowercase())
+        .collect();
+    for task in done {
+        for (feature, apps) in &task.found.manifest.suggest {
+            let names: Vec<String> = apps
+                .iter()
+                .map(|a| lookup::Query::parse(a).map_or_else(|_| a.clone(), |q| q.name()))
+                .collect();
+            if !names
+                .iter()
+                .any(|n| installed.contains(&n.to_ascii_lowercase()))
+            {
+                output::info(format!(
+                    "'{}' suggests installing {} ({feature})",
+                    task.found.name,
+                    apps.join(" or ")
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> (tempfile::TempDir, Layout) {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            root: root.path().to_path_buf(),
+            cache: root.path().join("cache"),
+        };
+        (root, layout)
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn tidy_turns_scoops_junction_into_the_real_folder() {
+        let (_root, layout) = scratch();
+        let app = layout.app("demo");
+        std::fs::create_dir_all(app.join("1.0")).unwrap();
+        std::fs::write(app.join("1.0").join("demo.exe"), b"new").unwrap();
+        std::fs::create_dir_all(app.join("0.9")).unwrap();
+        junction::create(app.join("1.0"), layout.current("demo")).unwrap();
+
+        tidy(&layout, "demo").unwrap();
+
+        let current = layout.current("demo");
+        assert!(!junction::exists(&current).unwrap_or(false));
+        assert_eq!(std::fs::read(current.join("demo.exe")).unwrap(), b"new");
+        assert_eq!(entries(&app), ["current"]);
+    }
+
+    #[test]
+    fn recover_restores_the_backup_after_an_interrupted_swap() {
+        let (_root, layout) = scratch();
+        let app = layout.app("demo");
+        std::fs::create_dir_all(app.join(BACKUP)).unwrap();
+        std::fs::write(app.join(BACKUP).join("demo.exe"), b"old").unwrap();
+        std::fs::create_dir_all(app.join(STAGING)).unwrap();
+
+        recover(&layout, "demo").unwrap();
+
+        assert_eq!(
+            std::fs::read(layout.current("demo").join("demo.exe")).unwrap(),
+            b"old"
+        );
+        assert_eq!(entries(&app), ["current"]);
+    }
+}

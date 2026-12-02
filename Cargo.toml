@@ -1,0 +1,36 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+repository = "https://github.com/usegelato/gelato"
+publish = false
+
+[workspace.lints.rust]
+# Only `gelato::sys` and the shim call Win32 APIs that need it.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# The shim is copied once per command: keep it small.
+[profile.release.package.gelato-shim]
+opt-level = "z"
+
+# Maximum optimization for published binaries (CI): `cargo build --profile dist`.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dist.package.gelato-shim]
+opt-level = "z"

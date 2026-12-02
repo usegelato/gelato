@@ -1,0 +1,70 @@
+//! The launcher as users run it: a copy named after the command, next to its `.shim` file.
+
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Copies the launcher to `<dir>\<name>.exe` and writes `<name>.shim` (unless `shim` is None).
+fn shim(dir: &Path, name: &str, shim: Option<&str>) -> PathBuf {
+    let exe = dir.join(format!("{name}.exe"));
+    std::fs::copy(env!("CARGO_BIN_EXE_gelato-shim"), &exe).unwrap();
+    if let Some(text) = shim {
+        std::fs::write(dir.join(format!("{name}.shim")), text).unwrap();
+    }
+    exe
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+const CMD: &str = r"C:\Windows\System32\cmd.exe";
+
+#[test]
+fn runs_the_target_with_fixed_and_passed_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = shim(
+        dir.path(),
+        "say",
+        Some(&format!("path = \"{CMD}\"\r\nargs = /c echo fixed\r\n")),
+    );
+    let output = Command::new(&exe)
+        .raw_arg("one \"two three\"")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output), "fixed one \"two three\"");
+
+    let output = Command::new(&exe).output().unwrap();
+    assert_eq!(stdout(&output), "fixed");
+}
+
+#[test]
+fn passes_the_exit_code_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = shim(
+        dir.path(),
+        "code",
+        Some(&format!("path = {CMD}\nargs = /c exit")),
+    );
+    for code in [0, 3, 300] {
+        let status = Command::new(&exe).arg(code.to_string()).status().unwrap();
+        assert_eq!(status.code(), Some(code));
+    }
+}
+
+#[test]
+fn explains_what_is_wrong() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("missing", None, "can't read"),
+        ("empty", Some("args = x"), "has no path"),
+        ("gone", Some(r"path = C:\does\not\exist.exe"), "can't run"),
+    ];
+    for (name, text, message) in cases {
+        let output = Command::new(shim(dir.path(), name, text)).output().unwrap();
+        assert!(!output.status.success(), "{name}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{name}: {stderr}");
+    }
+}

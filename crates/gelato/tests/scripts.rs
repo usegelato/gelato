@@ -1,0 +1,158 @@
+//! Manifest scripts and installers: trust, Scoop's variables, failures and rollback.
+//! These start PowerShell, so they are slower than the rest.
+
+mod common;
+
+use common::{World, zip};
+use serde_json::{Value, json};
+
+fn app_with_scripts(world: &World, version: &str, extra: &Value) -> Value {
+    let (url, hash) = world.serve(
+        &format!("/s-{version}.zip"),
+        zip(&[("payload.txt", version.as_bytes())]),
+    );
+    let mut manifest = json!({ "version": version, "url": url, "hash": hash });
+    for (key, value) in extra.as_object().unwrap() {
+        manifest[key] = value.clone();
+    }
+    manifest
+}
+
+#[test]
+fn scripts_from_untrusted_buckets_need_approval() {
+    let world = World::new();
+    let manifest = app_with_scripts(
+        &world,
+        "1",
+        &json!({ "post_install": "Set-Content \"$dir\\ran.txt\" yes" }),
+    );
+    world.manifest("local", "s", &manifest);
+
+    let run = world.fails(&["install", "s"]);
+    assert!(run.stderr.contains("runs PowerShell scripts"), "{run}");
+    assert!(
+        run.stderr.contains("Set-Content"),
+        "shows the script: {run}"
+    );
+    assert!(run.stderr.contains("without a terminal"), "{run}");
+    assert!(!world.apps().join("s").exists());
+
+    world.set_config("trusted_buckets", json!(["local"]));
+    world.ok(&["install", "s"]);
+    assert!(world.current("s").join("ran.txt").is_file());
+
+    // The comma-separated form `gelato config trusted_buckets a,b` writes works too.
+    world.ok(&["config", "trusted_buckets", "other,local"]);
+    world.ok(&["uninstall", "s"]);
+}
+
+#[test]
+fn scripts_see_scoops_variables_and_helpers() {
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let script = [
+        "$values = @($app, $version, $architecture, $bucket, $cmd, $fname, $manifest.version, (appdir $app), $persist_dir, $global)",
+        "Set-Content \"$dir\\vars.txt\" ($values -join '|')",
+        "info 'just saying'",
+        "warn 'careful now'",
+    ];
+    let manifest = app_with_scripts(&world, "1", &json!({ "post_install": script }));
+    world.manifest("local", "s", &manifest);
+    let run = world.ok(&["install", "s"]);
+    assert!(
+        run.stderr.contains("careful now"),
+        "warnings always show: {run}"
+    );
+    assert!(
+        !run.stderr.contains("just saying"),
+        "other output only with --verbose: {run}"
+    );
+
+    let vars = std::fs::read_to_string(world.current("s").join("vars.txt")).unwrap();
+    let persist = world.root.join(r"persist\s").display().to_string();
+    let app_dir = world.apps().join("s").display().to_string();
+    let expected = format!("s|1|64bit|local|install|s-1.zip|1|{app_dir}|{persist}|False");
+    assert_eq!(vars.trim(), expected);
+
+    let verbose = world.ok(&["update", "s", "--force", "--verbose"]);
+    assert!(verbose.stderr.contains("just saying"), "{verbose}");
+}
+
+#[test]
+fn a_failing_script_shows_its_output_and_rolls_back() {
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    world.manifest("local", "s", &app_with_scripts(&world, "1", &json!({})));
+    world.ok(&["install", "s"]);
+
+    let failing = json!({ "pre_install": ["Write-Output 'step one'", "throw 'boom'"] });
+    world.manifest("local", "s", &app_with_scripts(&world, "2", &failing));
+    let run = world.fails(&["update", "s"]);
+    assert!(
+        run.stderr.contains("pre_install script for 's' failed"),
+        "{run}"
+    );
+    assert!(
+        run.stderr.contains("step one"),
+        "the output is shown on failure: {run}"
+    );
+    assert!(run.stderr.contains("rolled back to s 1"), "{run}");
+    let payload = std::fs::read_to_string(world.current("s").join("payload.txt")).unwrap();
+    assert_eq!(payload, "1");
+
+    // A failing first install leaves nothing behind.
+    world.manifest("local", "t", &app_with_scripts(&world, "1", &failing));
+    world.fails(&["install", "t"]);
+    assert!(!world.apps().join("t").exists());
+}
+
+#[test]
+fn installers_and_uninstallers_run() {
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let hooks = json!({
+        "installer": { "script": "Set-Content \"$dir\\installed.txt\" $cmd" },
+        "pre_uninstall": "Set-Content \"$env:GELATO_TEST_MARK\\pre.txt\" $cmd",
+        "uninstaller": { "script": "Set-Content \"$env:GELATO_TEST_MARK\\uninstalled.txt\" $cmd" },
+        "post_uninstall": "Set-Content \"$env:GELATO_TEST_MARK\\post.txt\" $cmd",
+    });
+    world.manifest("local", "s", &app_with_scripts(&world, "1", &hooks));
+    let mark = world.dir.path().join("mark");
+    std::fs::create_dir_all(&mark).unwrap();
+
+    let run = |args: &[&str]| {
+        let mut command = world.command(std::path::Path::new(env!("CARGO_BIN_EXE_gelato")), args);
+        let run = common::Run::from(command.env("GELATO_TEST_MARK", &mark).output().unwrap());
+        assert!(run.success, "{args:?}: {run}");
+    };
+    run(&["install", "s"]);
+    let installed = std::fs::read_to_string(world.current("s").join("installed.txt")).unwrap();
+    assert_eq!(installed.trim(), "install");
+
+    run(&["uninstall", "s"]);
+    for file in ["pre.txt", "uninstalled.txt", "post.txt"] {
+        let text = std::fs::read_to_string(mark.join(file)).unwrap();
+        assert_eq!(text.trim(), "uninstall", "{file}");
+    }
+}
+
+#[test]
+fn scripts_can_use_their_buckets_scripts_folder() {
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let helpers = world.root.join(r"buckets\local\scripts\s");
+    std::fs::create_dir_all(&helpers).unwrap();
+    std::fs::write(
+        helpers.join("helper.ps1"),
+        "Set-Content \"$dir\\helped.txt\" ok",
+    )
+    .unwrap();
+    let manifest = app_with_scripts(
+        &world,
+        "1",
+        &json!({ "post_install": ". \"$bucketsdir\\$bucket\\scripts\\s\\helper.ps1\"" }),
+    );
+    world.manifest("local", "s", &manifest);
+    world.ok(&["install", "s"]);
+    assert!(world.current("s").join("helped.txt").is_file());
+}

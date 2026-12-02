@@ -1,0 +1,165 @@
+# Design
+
+Gelato is a drop-in replacement for [Scoop](https://scoop.sh): same buckets, same commands,
+same root (`$env:SCOOP`, the `root_path` config, or `~\scoop`) and config file, written in Rust.
+
+## Layout
+
+```
+~\scoop\
+  apps\<app>\current\       real directory, the only version installed
+    scoop-manifest.json     the manifest it was installed from
+    scoop-install.json      bucket or URL, architecture, hold, approved script digest
+  buckets\<name>\           git repositories (gelato's are bare and shallow)
+  cache\                    downloads, named as Scoop names them: <app>#<version>#<url hash><ext>
+  persist\<app>\            data kept across updates
+  shims\                    on PATH
+```
+
+`current` is a real directory, not Scoop's junction to `apps\<app>\<version>`. Its path never
+changes, so taskbar pins and shortcuts survive updates (a pin records the resolved exe path,
+which under Scoop is the versioned one), and no old versions pile up. Scoop's `manifest.json`
+/ `install.json` are read too, so apps Scoop installed work unchanged.
+
+## Install and update transaction
+
+```
+download all + verify hashes → extract into apps\<app>\.new
+→ (update) refuse if a program from the app runs; pre_uninstall, uninstaller, unlink, post_uninstall
+→ rename current → .old, .new → current
+→ pre_install, installer, persist, shims, shortcuts, psmodule, env, post_install
+→ write receipts → delete everything in apps\<app> but current → prune the app's cache
+```
+
+A failure after the swap removes the new version, renames `.old` back and relinks it. A crash
+mid-swap is repaired on the next run (`.old` without `current` is restored). Scripts always see
+`$dir` = `current`, the path the app keeps. A lock file in the root stops two gelato processes
+from working at once.
+
+Apps Scoop installed are migrated on their next `update` or by `cleanup`: the `current`
+junction becomes the real directory and old version folders go.
+
+## Uninstall
+
+Shims, shortcuts, environment variables, PATH entries, persist links and modules are derived
+from the installed copy of the manifest, which never changes after install; that works the
+same for apps Scoop installed. A shim is removed only if it still points into the app; when
+the app that owned a command is uninstalled, another installed app that provides it takes the
+command over (as in Scoop; `gelato shim alter` switches by hand).
+`--purge` also removes `persist\<app>`. The app's downloads leave the cache too.
+
+## Safety
+
+- **Hashes are mandatory.** A download without one is refused unless `--skip-hash-check` is
+  given. The hash, not the transport, is the integrity guarantee, so plain `http` URLs are
+  allowed (127 in the surveyed buckets).
+- **Paths are confined.** Archive entries with absolute paths or `..` are refused, links in
+  archives are skipped, and shim, shortcut and persist names and `extract_dir`/`extract_to`
+  can't leave the app's directory.
+- **Manifest scripts** run in a separate `pwsh` (or Windows PowerShell)
+  `-NoProfile -NonInteractive`, with Scoop's variables and a prelude of the Scoop helpers
+  scripts call (`crates/gelato/src/prelude.ps1`). Scripts from
+  [known buckets](https://github.com/ScoopInstaller/Scoop/blob/master/buckets.json) (matched by
+  remote URL) and from buckets listed in the `trusted_buckets` config run as they are; others
+  are shown and need a `y` on a terminal. The approval is stored as a digest, so a changed
+  script asks again.
+- **No elevation**, user-scope environment only. `--global` is out of scope for v1.
+- **No silent bucket switch:** an installed app updates from the bucket it came from. A name in
+  two buckets warns and takes the first (known buckets first); write `bucket/app` to choose.
+- `unsafe` is denied workspace-wide and allowed only in `gelato::sys` and the shim's two
+  Win32 calls.
+
+## Speed
+
+- No PowerShell for gelato's own work, only for manifest scripts.
+- Buckets are cloned and fetched with `gix` (no `git.exe`), all in parallel; manifests are read
+  from the fetched commit, so no worktree is needed. A bare clone gets its `scripts\` folder
+  written out, because manifests read helper files from `$bucketsdir\<bucket>\scripts`.
+- `search` reads every bucket in parallel straight from git objects (~150 ms for main).
+- Downloads run in parallel and are hashed while they stream.
+- zip, 7z (also self-extracting `.7z.exe`), tar.* and single compressed files are extracted
+  natively. MSI uses `msiexec /a` (built into Windows), Inno Setup uses `innounp`, everything
+  else (NSIS, rar, iso, …) uses 7-Zip; these helpers are installed on demand, as Scoop does.
+
+## Architecture
+
+On ARM64, gelato picks `arm64` (if the manifest has it), then `64bit` (emulated), then `32bit`;
+on x64, `64bit` then `32bit`. `--arch` and the `default_architecture` config override. An
+update keeps the architecture an app was installed with.
+
+## Shims
+
+Scoop's formats, so Scoop and gelato can share a root: `<name>.exe` + `<name>.shim` for
+programs (a copy of `gelato-shim.exe`, switched to the GUI subsystem for GUI programs so no
+console window flashes), `.cmd` and an extensionless sh script for batch, PowerShell, jar and
+Python targets.
+
+## CLI
+
+Scoop's commands and flags, so habits and scripts carry over. Not in v1: `--global`, `alias`
+(Scoop aliases are PowerShell snippets), `create`, `virustotal`, `app@version`. Scoop's
+per-command `-q` and `info -v` are global `--quiet` / `--verbose`; `--no-update-scoop` is
+accepted as an alias of `--no-self-update`. `setup` (hidden) installs gelato itself.
+
+Output follows uv:
+
+- stdout carries only data (`list`, `search`, `which`, `prefix`, `cat`, `export`, …), so it
+  pipes cleanly; everything else, script output included, goes to stderr.
+- One summary line per phase with timing: `Updated 4 buckets in 0.8s`,
+  `Installed 2 apps in 3.1s`, followed by the changes: ` + git 2.47.1`,
+  ` ~ 7zip 24.08 -> 24.09`, ` - foo 1.0`.
+- Progress bars only on a terminal; `error:` / `warning:` prefixes with `Caused by:` chains.
+
+## Self-update and releases
+
+`gelato update` without arguments updates gelato and the buckets; `install` does the same
+first when the last update is over 3 hours old, as Scoop does. Gelato updates itself from the
+[usegelato/gelato](https://github.com/usegelato/gelato) GitHub releases, verifying the asset's
+SHA-256 digest from the release API (no release yet is not an error). The running exe is
+renamed aside (Windows allows that) and replaced; the leftover is removed on the next run.
+
+Pushing a tag `vX.Y.Z` makes CI build both targets with the `dist` profile (fat LTO, one
+codegen unit, `panic = "abort"`) via `just dist <target>` and publish
+`gelato-<target>.zip` (`gelato.exe` + `gelato-shim.exe`).
+
+## Testing
+
+`just test` runs three kinds of tests; `just coverage` measures them. CI fails when line
+coverage is below 80 % in total or in any single file, so a well-covered total can't hide an
+untested module.
+
+- **Unit and property tests** next to the code. Property tests (proptest) cover rules that
+  must hold for every input: paths from archives and manifests never leave their directory,
+  cache names round-trip, the shim forwards its command line untouched, version ordering.
+- **End-to-end tests** (`crates/gelato/tests/`) run the real `gelato.exe` against a scratch
+  root, config, Start menu and registry key, with downloads from a local HTTP server
+  (`tests/common`). They cover install/update/uninstall, rollback, interrupted swaps, Scoop
+  migration, scripts and installers, buckets (local git repositories), self-update and the
+  failure paths (bad hashes, files in use, running apps). Nothing reaches the network.
+- **Launcher tests** (`crates/shim/tests/`) run `gelato-shim.exe` as a shim.
+
+Everything gelato writes can be redirected, which the end-to-end tests use:
+
+| Variable | Redirects |
+|---|---|
+| `SCOOP`, `SCOOP_CACHE` | root and cache |
+| `XDG_CONFIG_HOME` | the config file |
+| `APPDATA` | Start menu shortcuts |
+| `GELATO_TEST_ENV_KEY` | user environment: `HKCU\<key>` instead of `HKCU\Environment` |
+
+## Bucket survey
+
+Decisions above are based on the main, extras, java and nonportable buckets (2026-12, 4,684
+manifests):
+
+| What | Count |
+|---|---|
+| Manifests with any script | 1,502 (main 16 %, extras 42 %) |
+| `installer.script` / `uninstaller.script` | 391 / 263 |
+| Missing hash | 7 (all nonportable) |
+| `architecture` blocks | 3,646 |
+| URLs: zip / exe / 7z / msi / tar.* / nupkg / other | 4,041 / 1,177 / 864 / 273 / 387 / 74 / ~250 |
+| `innosetup: true` | 152 |
+| Scripts calling `Expand-7zipArchive` | 235 |
+| Manifest lines reading `$bucketsdir\<bucket>\scripts` | 94 |
+| Hashes: sha256 / sha1 / sha512 / md5 | 6,286 / 436 / 281 / 56 |

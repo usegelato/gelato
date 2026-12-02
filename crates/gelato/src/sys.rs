@@ -1,0 +1,136 @@
+//! The Win32 calls gelato needs that have no safe wrapper: the only module allowed `unsafe`.
+#![allow(unsafe_code)]
+
+use std::mem::size_of;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use windows::Win32::Foundation::{CloseHandle, LPARAM, WPARAM};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+};
+use windows::core::{HSTRING, Interface, PWSTR, w};
+
+/// Tells running programs (Explorer, terminals) that environment variables changed.
+pub fn broadcast_environment_change() {
+    // SAFETY: the lParam is a static NUL-terminated string; no result is read.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(w!("Environment").as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            5000,
+            None,
+        );
+    }
+}
+
+/// Writes a `.lnk` shortcut through the Shell, so Windows (and taskbar pinning) treat it
+/// like any other.
+pub fn create_shortcut(
+    link: &Path,
+    target: &Path,
+    args: Option<&str>,
+    icon: Option<&Path>,
+) -> Result<()> {
+    // SAFETY: plain COM calls on an object this function owns; strings are owned HSTRINGs
+    // that outlive the calls.
+    unsafe {
+        // Already initialized on this thread is fine; anything else surfaces below.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        shell_link.SetPath(&HSTRING::from(target.as_os_str()))?;
+        if let Some(dir) = target.parent() {
+            shell_link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+        }
+        if let Some(args) = args {
+            shell_link.SetArguments(&HSTRING::from(args))?;
+        }
+        if let Some(icon) = icon {
+            shell_link.SetIconLocation(&HSTRING::from(icon.as_os_str()), 0)?;
+        }
+        shell_link
+            .cast::<IPersistFile>()?
+            .Save(&HSTRING::from(link.as_os_str()), true)?;
+    }
+    Ok(())
+}
+
+/// Running processes whose executable lies under `dir`.
+pub fn processes_under(dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
+    let prefix = format!("{}\\", dir.display()).to_lowercase();
+    let mut found = Vec::new();
+    // SAFETY: the snapshot handle is closed below; PROCESSENTRY32W is sized as the API needs.
+    unsafe {
+        let snapshot =
+            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).context("can't list processes")?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).expect("small struct"),
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &raw mut entry).is_ok();
+        while more {
+            if let Some(path) = image_path(entry.th32ProcessID)
+                && path.to_string_lossy().to_lowercase().starts_with(&prefix)
+            {
+                found.push((entry.th32ProcessID, path));
+            }
+            more = Process32NextW(snapshot, &raw mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    Ok(found)
+}
+
+fn image_path(pid: u32) -> Option<PathBuf> {
+    // SAFETY: the handle is closed before returning; the buffer length is passed in and out.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = u32::try_from(buf.len()).expect("small buffer");
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        );
+        let _ = CloseHandle(process);
+        ok.ok()?;
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Harmless: running programs just re-read the user environment (every real install does
+    /// this). End-to-end tests skip it, so it is exercised here.
+    #[test]
+    fn broadcasting_an_environment_change_returns() {
+        super::broadcast_environment_change();
+    }
+
+    #[test]
+    fn finds_its_own_process() {
+        let exe = std::env::current_exe().unwrap();
+        let found = super::processes_under(exe.parent().unwrap()).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|(pid, path)| *pid == std::process::id() && *path == exe)
+        );
+    }
+}

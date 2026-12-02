@@ -1,0 +1,149 @@
+//! A shim: `<name>.exe` next to `<name>.shim` runs the program the `.shim` file names.
+//!
+//! Reads Scoop's format (`path = "C:\..."` and an optional `args = ...` line) and passes its
+//! own command line through untouched, so quoting survives. Stdio is inherited, Ctrl+C goes
+//! to the program, and the program's exit code becomes the shim's.
+
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("shim: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("can't find own path: {e}"))?;
+    let shim_file = exe.with_extension("shim");
+    let text = std::fs::read_to_string(&shim_file)
+        .map_err(|e| format!("can't read {}: {e}", shim_file.display()))?;
+    let (target, args) =
+        parse(&text).ok_or_else(|| format!("{} has no path", shim_file.display()))?;
+
+    let mut command = Command::new(&target);
+    if let Some(args) = args {
+        command.raw_arg(args);
+    }
+    let command_line = command_line();
+    let passed = arguments(&command_line);
+    if !passed.is_empty() {
+        command.raw_arg(passed);
+    }
+
+    ignore_ctrl_c();
+    let status = command
+        .status()
+        .map_err(|e| format!("can't run {}: {e}", target.display()))?;
+    // Exit codes are 32-bit on Windows; ExitCode only takes a u8, so exit directly.
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+/// Parses `path = "..."` and `args = ...` lines.
+fn parse(text: &str) -> Option<(PathBuf, Option<&str>)> {
+    let mut path = None;
+    let mut args = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "path" => path = Some(PathBuf::from(value.trim_matches('"'))),
+            "args" if !value.is_empty() => args = Some(value),
+            _ => {}
+        }
+    }
+    path.map(|p| (p, args))
+}
+
+/// The raw command line after the program name, as Windows parses it.
+fn arguments(command_line: &str) -> &str {
+    let rest = if let Some(quoted) = command_line.strip_prefix('"') {
+        quoted.split_once('"').map_or("", |(_, rest)| rest)
+    } else {
+        command_line
+            .split_once([' ', '\t'])
+            .map_or("", |(_, rest)| rest)
+    };
+    rest.trim_start_matches([' ', '\t'])
+}
+
+#[allow(unsafe_code)]
+fn command_line() -> String {
+    // SAFETY: GetCommandLineW returns a valid, NUL-terminated string owned by the process.
+    unsafe {
+        let ptr = windows_sys::Win32::System::Environment::GetCommandLineW();
+        let mut len = 0;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+/// Ctrl+C reaches the child through the shared console; the shim just waits for it to exit.
+#[allow(unsafe_code)]
+fn ignore_ctrl_c() {
+    // SAFETY: a null handler with TRUE makes this process ignore Ctrl+C; no pointers involved.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_scoop_shim_files() {
+        let (path, args) =
+            parse("path = \"C:\\apps\\x\\current\\x.exe\"\r\nargs = --flag \"a b\"\r\n").unwrap();
+        assert_eq!(path, PathBuf::from("C:\\apps\\x\\current\\x.exe"));
+        assert_eq!(args, Some("--flag \"a b\""));
+        assert_eq!(parse("path = C:\\x.exe").unwrap().1, None);
+        assert!(parse("args = x").is_none());
+    }
+
+    #[test]
+    fn splits_off_the_program_name() {
+        assert_eq!(arguments("\"C:\\a b\\x.exe\"  --v \"q r\""), "--v \"q r\"");
+        assert_eq!(arguments("x.exe a"), "a");
+        assert_eq!(arguments("x.exe"), "");
+    }
+
+    proptest::proptest! {
+        /// Whatever follows the program name is passed on byte for byte.
+        #[test]
+        fn passes_the_rest_through(
+            program in r"[A-Za-z]:\\[A-Za-z0-9 \\]{0,20}\.exe",
+            rest in r"[^\x00]{0,40}",
+        ) {
+            let rest = rest.trim_start_matches([' ', '\t']);
+            let quoted = format!("\"{program}\" {rest}");
+            proptest::prop_assert_eq!(arguments(&quoted), rest);
+            if !program.contains(' ') {
+                let unquoted = format!("{program}\t{rest}");
+                proptest::prop_assert_eq!(arguments(&unquoted), rest);
+            }
+        }
+
+        /// The fields gelato writes are read back.
+        #[test]
+        fn reads_what_gelato_writes(
+            path in r"[A-Za-z]:\\[A-Za-z0-9 ._\\-]{1,30}",
+            args in r"[^\r\n]{0,30}",
+        ) {
+            let text = format!("path = \"{path}\"\r\nargs = {args}\r\n");
+            let (parsed, parsed_args) = parse(&text).unwrap();
+            proptest::prop_assert_eq!(parsed, PathBuf::from(path));
+            let args = args.trim();
+            proptest::prop_assert_eq!(parsed_args, (!args.is_empty()).then_some(args));
+        }
+    }
+}

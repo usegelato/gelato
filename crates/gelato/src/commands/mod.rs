@@ -1,0 +1,122 @@
+//! One module per command; `run` dispatches.
+
+mod bucket;
+mod cache;
+mod checkup;
+mod cleanup;
+mod config;
+mod export;
+mod info;
+mod install;
+mod list;
+mod query;
+mod reset;
+mod search;
+mod setup;
+mod shim;
+mod status;
+mod update;
+
+use anyhow::Result;
+use owo_colors::OwoColorize;
+
+use crate::cli::{Cli, Command};
+use crate::ctx::Ctx;
+use crate::installed::Installed;
+
+pub fn run(cli: Cli) -> Result<()> {
+    crate::selfupdate::remove_leftovers();
+    let ctx = Ctx::new()?;
+    match cli.command {
+        Command::Bucket(command) => bucket::run(&ctx, command),
+        Command::Cache { command } => cache::run(&ctx, command),
+        Command::Cat { app } => query::cat(&ctx, &app),
+        Command::Checkup => checkup::run(&ctx),
+        Command::Cleanup { apps, all, cache } => cleanup::run(&ctx, &apps, all, cache),
+        Command::Config { name, value } => config::run(name.as_deref(), value),
+        Command::Depends { app } => query::depends(&ctx, &app),
+        Command::Download { apps, force, fetch } => install::download(&ctx, &apps, force, &fetch),
+        Command::Export { config } => export::export(&ctx, config),
+        Command::Hold { apps } => query::hold(&ctx, &apps, true),
+        Command::Home { app } => query::home(&ctx, &app),
+        Command::Import { file } => export::import(&ctx, &file),
+        Command::Info { app } => info::run(&ctx, &app),
+        Command::Install {
+            apps,
+            independent,
+            fetch,
+        } => install::install(&ctx, &apps, independent, &fetch),
+        Command::List { query } => list::run(&ctx, query.as_deref()),
+        Command::Prefix { app } => query::prefix(&ctx, &app),
+        Command::Reset { apps } => reset::run(&ctx, &apps),
+        Command::Search { query } => search::run(&ctx, query.as_deref()),
+        Command::Setup => setup::run(&ctx),
+        Command::Shim(command) => shim::run(&ctx, command),
+        Command::Status { local } => status::run(&ctx, local),
+        Command::Unhold { apps } => query::hold(&ctx, &apps, false),
+        Command::Uninstall { apps, purge } => install::uninstall(&ctx, &apps, purge),
+        Command::Update {
+            apps,
+            all,
+            force,
+            independent,
+            no_cache,
+            skip_hash_check,
+        } => {
+            let options = crate::install::Options {
+                use_cache: !no_cache,
+                check_hash: !skip_hash_check,
+                independent,
+                arch: None,
+            };
+            update::run(&ctx, &apps, all, force, options)
+        }
+        Command::Which { command } => query::which(&ctx, &command),
+    }
+}
+
+/// Installed apps named by `names`; `*` (or `all`) means every installed app.
+fn installed_apps(ctx: &Ctx, names: &[String], all: bool) -> Result<Vec<Installed>> {
+    if all || names.iter().any(|n| n == "*") {
+        return Installed::all(&ctx.layout);
+    }
+    names
+        .iter()
+        .map(|name| Installed::get(&ctx.layout, name))
+        .collect()
+}
+
+/// Prints rows as aligned columns on stdout, with a bold header.
+fn table(headers: &[&str], rows: &[Vec<String>]) {
+    let widths: Vec<usize> = (0..headers.len())
+        .map(|i| {
+            rows.iter()
+                .map(|r| r.get(i).map_or(0, |c| c.chars().count()))
+                .chain([headers[i].len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |cells: Vec<String>| {
+        let padded: Vec<String> = cells
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        padded.join("  ").trim_end().to_owned()
+    };
+    anstream::println!(
+        "{}",
+        line(headers.iter().map(|h| (*h).to_owned()).collect()).bold()
+    );
+    for row in rows {
+        anstream::println!("{}", line(row.clone()));
+    }
+}
+
+/// `2026-12-02 17:50`, local time.
+fn format_time(time: jiff::Timestamp) -> String {
+    time.to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string()
+}

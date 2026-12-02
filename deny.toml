@@ -1,0 +1,22 @@
+# https://embarkstudios.github.io/cargo-deny/
+[graph]
+targets = ["aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"]
+
+[advisories]
+ignore = []
+
+[licenses]
+# Permissive licenses only (gelato itself is MIT).
+allow = ["Apache-2.0", "MIT", "MIT-0", "Unicode-3.0", "Zlib", "bzip2-1.0.6"]
+confidence-threshold = 0.8
+# The workspace crates aren't published to a registry.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

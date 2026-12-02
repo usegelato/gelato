@@ -1,0 +1,851 @@
+//! Archive extraction with Scoop's rules: which files get extracted, `extract_dir` picks a
+//! folder inside the archive, `extract_to` a folder in the app.
+//!
+//! zip, 7z, tar.* and single compressed files are extracted natively, refusing entries that
+//! would land outside the target. MSI uses `msiexec /a` (built into Windows), Inno Setup
+//! `innounp`, and anything else 7-Zip, like Scoop.
+
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::layout::Layout;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Zip,
+    SevenZip,
+    Tar(Compression),
+    /// A single compressed file, like `tool.exe.gz`.
+    Single(Compression),
+    Msi,
+    Inno,
+    /// Formats only 7-Zip handles (rar, iso, split archives, self-extracting 7z, ...).
+    External7z,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    None,
+    Gzip,
+    Xz,
+    Lzma,
+    Bzip2,
+    Zstd,
+}
+
+/// Helper apps some methods need, by Scoop app name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Helper {
+    SevenZip,
+    Innounp,
+    Dark,
+}
+
+impl Helper {
+    #[must_use]
+    pub fn app(self) -> &'static str {
+        match self {
+            Helper::SevenZip => "7zip",
+            Helper::Innounp => "innounp",
+            Helper::Dark => "dark",
+        }
+    }
+
+    /// The helper's executable, if installed.
+    #[must_use]
+    pub fn path(self, layout: &Layout) -> Option<PathBuf> {
+        let candidates: &[(&str, &str)] = match self {
+            Helper::SevenZip => &[("7zip", "7z.exe")],
+            Helper::Innounp => &[
+                ("innounp-unicode", "innounp.exe"),
+                ("innounp", "innounp.exe"),
+            ],
+            Helper::Dark => &[("dark", "dark.exe"), ("wixtoolset", "wix.exe")],
+        };
+        candidates
+            .iter()
+            .map(|(app, exe)| layout.current(app).join(exe))
+            .find(|p| p.is_file())
+    }
+}
+
+/// How Scoop would extract a downloaded file, if at all.
+#[must_use]
+pub fn method(file_name: &str, innosetup: bool) -> Option<Method> {
+    let name = file_name.to_ascii_lowercase();
+    let ext = |e: &str| name.ends_with(e);
+    let method = if ext(".zip") || ext(".nupkg") {
+        Method::Zip
+    } else if ext(".msi") {
+        Method::Msi
+    } else if ext(".exe") && innosetup {
+        Method::Inno
+    } else if ext(".7z") {
+        Method::SevenZip
+    } else if ext(".tar") {
+        Method::Tar(Compression::None)
+    } else if ext(".tar.gz") || ext(".tgz") {
+        Method::Tar(Compression::Gzip)
+    } else if ext(".tar.xz") || ext(".txz") {
+        Method::Tar(Compression::Xz)
+    } else if ext(".tar.lzma") {
+        Method::Tar(Compression::Lzma)
+    } else if ext(".tar.bz2") || ext(".tbz") || ext(".tbz2") {
+        Method::Tar(Compression::Bzip2)
+    } else if ext(".tar.zst") || ext(".tzst") {
+        Method::Tar(Compression::Zstd)
+    } else if ext(".gz") {
+        Method::Single(Compression::Gzip)
+    } else if ext(".xz") {
+        Method::Single(Compression::Xz)
+    } else if ext(".lzma") {
+        Method::Single(Compression::Lzma)
+    } else if ext(".bz2") {
+        Method::Single(Compression::Bzip2)
+    } else if ext(".zst") {
+        Method::Single(Compression::Zstd)
+    } else if needs_7zip(&name) {
+        Method::External7z
+    } else {
+        return None;
+    };
+    Some(method)
+}
+
+/// Scoop's `Test-7zipRequirement`, for what's left after the native formats.
+fn needs_7zip(name: &str) -> bool {
+    regex::Regex::new(
+        r"\.(001|7z|bz(ip)?2?|gz|img|iso|lzma|lzh|nupkg|rar|tar|t[abgpx]z2?|t?zst|xz)(\.[^\d.]+)?$",
+    )
+    .expect("valid regex")
+    .is_match(name)
+}
+
+impl Method {
+    #[must_use]
+    pub fn helper(self) -> Option<Helper> {
+        match self {
+            Method::External7z => Some(Helper::SevenZip),
+            Method::Inno => Some(Helper::Innounp),
+            _ => None,
+        }
+    }
+}
+
+/// Extracts `archive` into `dest`, taking only `extract_dir` from it, then deletes `archive`.
+/// `progress` hears (entries done, entries in total) where the format says how many there are.
+pub fn extract(
+    layout: &Layout,
+    method: Method,
+    archive: &Path,
+    dest: &Path,
+    extract_dir: Option<&str>,
+    progress: &dyn Fn(u64, u64),
+) -> Result<()> {
+    let parent = archive
+        .parent()
+        .context("archive has no parent directory")?;
+    let temp = parent.join(".gelato-extract");
+    if temp.exists() {
+        std::fs::remove_dir_all(&temp)?;
+    }
+    std::fs::create_dir_all(&temp)?;
+    let mut extract_dir = extract_dir.filter(|d| !d.is_empty());
+
+    let root = match method {
+        Method::Zip => unzip(archive, &temp, progress).map(|()| temp.clone()),
+        Method::SevenZip => un7z(archive, &temp, progress).map(|()| temp.clone()),
+        Method::Tar(compression) => {
+            untar(decompressor(archive, compression)?, &temp).map(|()| temp.clone())
+        }
+        Method::Single(compression) => {
+            let name = archive.file_stem().context("no file name")?;
+            let mut out = File::create(temp.join(name))?;
+            std::io::copy(&mut decompressor(archive, compression)?, &mut out)?;
+            Ok(temp.clone())
+        }
+        Method::Msi => msiexec(archive, &temp),
+        Method::External7z => seven_zip(layout, archive, &temp).map(|()| temp.clone()),
+        // innounp applies `extract_dir` itself.
+        Method::Inno => innounp(layout, archive, &temp, extract_dir.take()).map(|()| temp.clone()),
+    }
+    .with_context(|| format!("can't extract {}", archive.display()))?;
+
+    let source = match extract_dir {
+        Some(dir) => safe_join(&root, dir).and_then(|p| {
+            ensure!(p.is_dir(), "'{dir}' (extract_dir) isn't in the archive");
+            Ok(p)
+        })?,
+        None => root,
+    };
+    merge_into(&source, dest)?;
+    std::fs::remove_dir_all(&temp)?;
+    std::fs::remove_file(archive)?;
+    Ok(())
+}
+
+fn unzip(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive)?))?;
+    let total = zip.len() as u64;
+    for i in 0..zip.len() {
+        progress(i as u64, total);
+        let mut entry = zip.by_index(i)?;
+        if entry.is_symlink() {
+            continue;
+        }
+        let path = safe_join(dest, &entry.name()?)?;
+        if entry.is_dir() {
+            std::fs::create_dir_all(&path)?;
+        } else {
+            write_file(&path, &mut entry)?;
+        }
+    }
+    Ok(())
+}
+
+fn un7z(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
+    let mut reader = open_7z(archive)?;
+    let total = reader.archive().files.len() as u64;
+    let mut done = 0;
+    let mut failure = None;
+    reader.for_each_entries(|entry, data| {
+        progress(done, total);
+        done += 1;
+        let result = safe_join(dest, entry.name()).and_then(|path| {
+            if entry.is_directory() {
+                std::fs::create_dir_all(&path)?;
+            } else {
+                write_file(&path, data)?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                failure = Some(err);
+                Ok(false)
+            }
+        }
+    })?;
+    failure.map_or(Ok(()), Err)
+}
+
+const SEVEN_ZIP_SIGNATURE: [u8; 6] = [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C];
+
+/// SFX program stubs are well under this size.
+const MAX_SFX_STUB: u64 = 4 << 20;
+
+type SevenZipReader = sevenz_rust2::ArchiveReader<Offset<BufReader<File>>>;
+
+/// Opens a 7z archive, or the one inside a self-extracting `.exe` (such as Git for Windows'
+/// `PortableGit-*.7z.exe`). The stub's code contains the signature too, so each candidate
+/// offset is tried until one parses as an archive.
+fn open_7z(archive: &Path) -> Result<SevenZipReader> {
+    let mut head = Vec::new();
+    File::open(archive)?
+        .take(MAX_SFX_STUB)
+        .read_to_end(&mut head)?;
+    let candidates: Vec<u64> = if head.starts_with(b"MZ") {
+        head.windows(SEVEN_ZIP_SIGNATURE.len())
+            .enumerate()
+            .filter(|(_, w)| *w == SEVEN_ZIP_SIGNATURE)
+            .map(|(i, _)| i as u64)
+            .collect()
+    } else {
+        vec![0]
+    };
+    let mut last_error = None;
+    for start in candidates {
+        let source = Offset::new(BufReader::new(File::open(archive)?), start)?;
+        match sevenz_rust2::ArchiveReader::new(source, sevenz_rust2::Password::empty()) {
+            Ok(reader) => return Ok(reader),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    match last_error {
+        Some(err) => Err(err.into()),
+        None => bail!("self-extracting archive without a 7z archive inside"),
+    }
+}
+
+/// A reader that sees `inner` from `start` on, as if it began there.
+struct Offset<R> {
+    inner: R,
+    start: u64,
+}
+
+impl<R: Seek> Offset<R> {
+    fn new(mut inner: R, start: u64) -> std::io::Result<Self> {
+        inner.seek(SeekFrom::Start(start))?;
+        Ok(Self { inner, start })
+    }
+}
+
+impl<R: Read> Read for Offset<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for Offset<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let pos = match pos {
+            SeekFrom::Start(n) => SeekFrom::Start(self.start + n),
+            other => other,
+        };
+        let absolute = self.inner.seek(pos)?;
+        absolute.checked_sub(self.start).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before the archive start",
+            )
+        })
+    }
+}
+
+fn untar(reader: Box<dyn Read>, dest: &Path) -> Result<()> {
+    let mut tar = tar::Archive::new(reader);
+    tar.set_preserve_permissions(false);
+    tar.set_overwrite(true);
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        if !matches!(
+            entry.header().entry_type(),
+            tar::EntryType::Regular | tar::EntryType::Directory | tar::EntryType::Continuous
+        ) {
+            continue; // links, devices and metadata entries
+        }
+        let name = entry.path()?.to_string_lossy().into_owned();
+        safe_join(dest, &name)?;
+        ensure!(
+            entry.unpack_in(dest)?,
+            "'{name}' leaves the target directory"
+        );
+    }
+    Ok(())
+}
+
+fn decompressor(archive: &Path, compression: Compression) -> Result<Box<dyn Read>> {
+    let file = BufReader::new(File::open(archive)?);
+    Ok(match compression {
+        Compression::None => Box::new(file),
+        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        Compression::Xz => Box::new(lzma_rust2::XzReader::new(file, true)),
+        Compression::Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(file, u32::MAX, None)?),
+        Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
+        Compression::Zstd => Box::new(ruzstd::decoding::StreamingDecoder::new(file)?),
+    })
+}
+
+/// `msiexec /a`: an administrative install, which only unpacks. Returns the unpacked root.
+fn msiexec(archive: &Path, temp: &Path) -> Result<PathBuf> {
+    let target = temp.join("SourceDir");
+    let log = temp.join("msi.log");
+    let status = Command::new("msiexec.exe")
+        .arg("/a")
+        .arg(archive)
+        .arg("/qn")
+        .arg(format!("TARGETDIR={}", target.display()))
+        .arg("/lwe")
+        .arg(&log)
+        .status()
+        .context("can't run msiexec")?;
+    if !status.success() {
+        let details = std::fs::read(&log)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        bail!("msiexec failed ({status}){}", tail(&details));
+    }
+    let _ = std::fs::remove_file(&log);
+    if let Some(name) = archive.file_name() {
+        let _ = std::fs::remove_file(target.join(name));
+    }
+    Ok(target)
+}
+
+fn seven_zip(layout: &Layout, archive: &Path, dest: &Path) -> Result<()> {
+    let exe = Helper::SevenZip
+        .path(layout)
+        .context("7-Zip is needed: `gelato install 7zip`")?;
+    run(Command::new(exe)
+        .arg("x")
+        .arg(archive)
+        .arg(format!("-o{}", dest.display()))
+        .args(["-xr!*.nsis", "-y"]))?;
+    // Compressed tarballs come out of 7-Zip as a single .tar.
+    let entries: Vec<_> = std::fs::read_dir(dest)?.collect::<Result<_, _>>()?;
+    if let [single] = entries.as_slice()
+        && single
+            .path()
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("tar"))
+    {
+        let tarball = single.path();
+        untar(decompressor(&tarball, Compression::None)?, dest)?;
+        std::fs::remove_file(tarball)?;
+    }
+    Ok(())
+}
+
+fn innounp(layout: &Layout, archive: &Path, dest: &Path, extract_dir: Option<&str>) -> Result<()> {
+    let exe = Helper::Innounp
+        .path(layout)
+        .context("innounp is needed: `gelato install innounp`")?;
+    let root = match extract_dir {
+        Some(dir) if dir.starts_with('{') => dir.to_owned(),
+        Some(dir) => format!("{{app}}\\{dir}"),
+        None => "{app}".to_owned(),
+    };
+    run(Command::new(exe)
+        .arg("-x")
+        .arg(format!("-d{}", dest.display()))
+        .arg(archive)
+        .arg("-y")
+        .arg(format!("-c{root}")))
+}
+
+/// Runs a helper, putting its output into the error if it fails.
+fn run(command: &mut Command) -> Result<()> {
+    let program = Path::new(command.get_program()).display().to_string();
+    let output = command
+        .output()
+        .with_context(|| format!("can't run {program}"))?;
+    if !output.status.success() {
+        let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        bail!("{program} failed ({}){}", output.status, tail(&log));
+    }
+    Ok(())
+}
+
+fn tail(log: &str) -> String {
+    let lines: Vec<_> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(10);
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(":\n{}", lines[start..].join("\n"))
+    }
+}
+
+fn write_file(path: &Path, data: &mut dyn Read) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file =
+        File::create(path).with_context(|| format!("can't create {}", path.display()))?;
+    std::io::copy(data, &mut file)?;
+    Ok(())
+}
+
+/// Joins an archive entry name to `base`, refusing anything that could land outside it.
+pub fn safe_join(base: &Path, name: &str) -> Result<PathBuf> {
+    let mut path = base.to_path_buf();
+    for part in name
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty() && *p != ".")
+    {
+        let mut components = Path::new(part).components();
+        ensure!(
+            matches!(
+                (components.next(), components.next()),
+                (Some(Component::Normal(_)), None)
+            ) && !part.contains(':'),
+            "unsafe path '{name}' in archive"
+        );
+        path.push(part);
+    }
+    Ok(path)
+}
+
+/// Moves everything in `source` into `dest`, merging directories and replacing files.
+pub fn merge_into(source: &Path, dest: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = dest.join(entry.file_name());
+        let is_dir = entry.file_type()?.is_dir();
+        if target.is_dir() && is_dir {
+            merge_into(&entry.path(), &target)?;
+            continue;
+        }
+        if target.is_dir() {
+            std::fs::remove_dir_all(&target)?;
+        } else if target.exists() {
+            std::fs::remove_file(&target)?;
+        }
+        std::fs::rename(entry.path(), &target).with_context(|| {
+            format!(
+                "can't move {} to {}",
+                entry.path().display(),
+                target.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn offset_reader_hides_the_stub() {
+        let mut reader = Offset::new(std::io::Cursor::new(b"stubARCHIVE".to_vec()), 4).unwrap();
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "ARCHIVE");
+        assert_eq!(reader.seek(SeekFrom::Start(2)).unwrap(), 2);
+        assert_eq!(reader.seek(SeekFrom::End(-1)).unwrap(), 6);
+        assert!(reader.seek(SeekFrom::Current(-10)).is_err());
+    }
+
+    #[test]
+    fn methods_follow_scoop() {
+        assert_eq!(method("a.zip", false), Some(Method::Zip));
+        assert_eq!(
+            method("A.TAR.GZ", false),
+            Some(Method::Tar(Compression::Gzip))
+        );
+        assert_eq!(method("setup.exe", false), None);
+        assert_eq!(method("setup.exe", true), Some(Method::Inno));
+        assert_eq!(
+            method("PortableGit.7z.exe", false),
+            Some(Method::External7z)
+        );
+        assert_eq!(method("dl.7z_", false), None);
+        assert_eq!(
+            method("tool.exe.gz", false),
+            Some(Method::Single(Compression::Gzip))
+        );
+        assert_eq!(method("x.rar", false), Some(Method::External7z));
+    }
+
+    #[test]
+    fn safe_join_refuses_escapes() {
+        let base = Path::new("C:\\base");
+        assert_eq!(
+            safe_join(base, "a/b\\c.txt").unwrap(),
+            Path::new("C:\\base\\a\\b\\c.txt")
+        );
+        assert!(safe_join(base, "../x").is_err());
+        assert!(safe_join(base, "a/../../x").is_err());
+        assert!(safe_join(base, "C:/Windows/x").is_err());
+        assert!(
+            safe_join(base, "\\\\server\\share")
+                .is_ok_and(|p| p == Path::new("C:\\base\\server\\share"))
+        );
+    }
+
+    #[test]
+    fn zip_with_extract_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("app.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("app-1.0/bin/app.exe", options).unwrap();
+        zip.write_all(b"exe").unwrap();
+        zip.start_file("app-1.0/readme.txt", options).unwrap();
+        zip.write_all(b"hi").unwrap();
+        zip.finish().unwrap();
+
+        let dest = dir.path().join("dest");
+        let layout = Layout {
+            root: dir.path().into(),
+            cache: dir.path().into(),
+        };
+        extract(
+            &layout,
+            Method::Zip,
+            &archive,
+            &dest,
+            Some("app-1.0"),
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dest.join("bin/app.exe")).unwrap(), b"exe");
+        assert!(dest.join("readme.txt").is_file());
+        assert!(!archive.exists());
+        assert!(!dir.path().join(".gelato-extract").exists());
+    }
+
+    /// Extracts `bytes` saved as `name` with the method Scoop would pick; returns the scratch
+    /// folder (deleted on drop) and the target in it.
+    fn extract_bytes(
+        name: &str,
+        bytes: &[u8],
+        extract_dir: Option<&str>,
+    ) -> Result<(tempfile::TempDir, PathBuf)> {
+        let scratch = tempfile::tempdir()?;
+        let dir = scratch.path().to_path_buf();
+        let archive = dir.join(name);
+        std::fs::write(&archive, bytes)?;
+        let layout = Layout {
+            root: dir.clone(),
+            cache: dir.clone(),
+        };
+        let dest = dir.join("dest");
+        let method = method(name, false).context("no method")?;
+        extract(
+            &layout,
+            method,
+            &archive,
+            &dest,
+            extract_dir,
+            &|done, total| assert!(done < total),
+        )?;
+        assert!(!archive.exists(), "the archive is deleted");
+        Ok((scratch, dest))
+    }
+
+    fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = ::tar::Builder::new(Vec::new());
+        for (name, data) in files {
+            let mut header = ::tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn xz(data: &[u8]) -> Vec<u8> {
+        let mut writer =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap()
+    }
+
+    fn lzma(data: &[u8]) -> Vec<u8> {
+        let options = lzma_rust2::LzmaOptions::with_preset(1);
+        let mut writer =
+            lzma_rust2::LzmaWriter::new(Vec::new(), &options, true, true, None).unwrap();
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap()
+    }
+
+    fn bzip2(data: &[u8]) -> Vec<u8> {
+        let mut encoder = ::bzip2::write::BzEncoder::new(Vec::new(), ::bzip2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn zstd(data: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    fn seven_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let source = tempfile::tempdir().unwrap();
+        for (name, data) in files {
+            let path = source.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        let out = sevenz_rust2::compress(source.path(), std::io::Cursor::new(Vec::new())).unwrap();
+        out.into_inner()
+    }
+
+    const FILES: [(&str, &[u8]); 2] = [
+        ("app-1/bin/app.cmd", b"@echo app"),
+        ("app-1/readme.txt", b"hi"),
+    ];
+
+    #[test]
+    fn every_native_format_extracts() {
+        let tarball = tar(&FILES);
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("a.tar", tarball.clone()),
+            ("a.tar.gz", gzip(&tarball)),
+            ("a.tgz", gzip(&tarball)),
+            ("a.tar.xz", xz(&tarball)),
+            ("a.tar.lzma", lzma(&tarball)),
+            ("a.tar.bz2", bzip2(&tarball)),
+            ("a.tar.zst", zstd(&tarball)),
+            ("a.7z", seven_zip(&FILES)),
+        ];
+        for (name, bytes) in cases {
+            let (_scratch, dest) = extract_bytes(name, &bytes, Some("app-1"))
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(
+                std::fs::read(dest.join(r"bin\app.cmd")).unwrap(),
+                b"@echo app",
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read(dest.join("readme.txt")).unwrap(),
+                b"hi",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_compressed_files_lose_their_extension() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("tool.exe.gz", gzip(b"tool")),
+            ("tool.exe.xz", xz(b"tool")),
+            ("tool.exe.lzma", lzma(b"tool")),
+            ("tool.exe.bz2", bzip2(b"tool")),
+            ("tool.exe.zst", zstd(b"tool")),
+        ];
+        for (name, bytes) in cases {
+            let (_scratch, dest) =
+                extract_bytes(name, &bytes, None).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(
+                std::fs::read(dest.join("tool.exe")).unwrap(),
+                b"tool",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_extracting_7z_is_found_behind_its_stub() {
+        // The stub contains the signature too, as real SFX stubs do.
+        let mut sfx = b"MZ fake stub ".to_vec();
+        sfx.extend_from_slice(&SEVEN_ZIP_SIGNATURE);
+        sfx.extend_from_slice(&[0; 64]);
+        sfx.extend(seven_zip(&FILES));
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("PortableGit.7z.exe");
+        std::fs::write(&archive, &sfx).unwrap();
+        let reader = open_7z(&archive).unwrap();
+        assert_eq!(
+            reader
+                .archive()
+                .files
+                .iter()
+                .filter(|f| f.has_stream())
+                .count(),
+            2
+        );
+
+        std::fs::write(&archive, b"MZ no archive here").unwrap();
+        assert!(open_7z(&archive).is_err());
+    }
+
+    #[test]
+    fn broken_and_hostile_archives_fail() {
+        assert!(extract_bytes("a.zip", b"not a zip", None).is_err());
+        assert!(extract_bytes("a.7z", b"not a 7z", None).is_err());
+        assert!(extract_bytes("a.tar.gz", b"not gzip", None).is_err());
+        assert!(extract_bytes("a.tar.zst", b"not zstd", None).is_err());
+        let err = extract_bytes("a.tar", &tar(&FILES), Some("missing")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("isn't in the archive"),
+            "{err:#}"
+        );
+        assert!(extract_bytes("a.tar", &tar(&FILES), Some("../..")).is_err());
+
+        // tar::Builder refuses `..` names, so write the header by hand.
+        let mut header = ::tar::Header::new_old();
+        header.as_mut_bytes()[..9].copy_from_slice(b"../x.txt\0");
+        header.set_size(1);
+        header.set_entry_type(::tar::EntryType::Regular);
+        header.set_cksum();
+        let mut evil = header.as_bytes().to_vec();
+        evil.extend_from_slice(&[b'x'; 512]);
+        evil.extend_from_slice(&[0; 1024]);
+        assert!(extract_bytes("evil.tar", &evil, None).is_err());
+    }
+
+    #[test]
+    fn external_tools_must_be_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            root: dir.path().into(),
+            cache: dir.path().into(),
+        };
+        assert_eq!(Helper::SevenZip.path(&layout), None);
+        let archive = dir.path().join("a.rar");
+        std::fs::write(&archive, b"rar").unwrap();
+        let err = extract(
+            &layout,
+            Method::External7z,
+            &archive,
+            &dir.path().join("d"),
+            None,
+            &|_, _| {},
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("7zip"), "{err:#}");
+        let err = extract(
+            &layout,
+            Method::Inno,
+            &archive,
+            &dir.path().join("d"),
+            None,
+            &|_, _| {},
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("innounp"), "{err:#}");
+
+        let seven = layout.current("7zip");
+        std::fs::create_dir_all(&seven).unwrap();
+        std::fs::write(seven.join("7z.exe"), b"").unwrap();
+        assert_eq!(Helper::SevenZip.path(&layout), Some(seven.join("7z.exe")));
+        assert_eq!(Method::External7z.helper(), Some(Helper::SevenZip));
+        assert_eq!(Method::Zip.helper(), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn safe_join_stays_inside(name in r"[a-zA-Z0-9._/\\:-]{0,24}") {
+            let base = Path::new(r"C:\base");
+            if let Ok(joined) = safe_join(base, &name) {
+                proptest::prop_assert!(joined.starts_with(base));
+                proptest::prop_assert!(joined.components().all(|c| !matches!(c, Component::ParentDir)));
+            }
+        }
+
+        #[test]
+        fn offset_reader_is_the_tail(data in proptest::collection::vec(proptest::num::u8::ANY, 0..256), start in 0usize..300, at in 0u64..300) {
+            let start = start.min(data.len());
+            let mut reader = Offset::new(std::io::Cursor::new(data.clone()), start as u64).unwrap();
+            let mut tail = Vec::new();
+            reader.read_to_end(&mut tail).unwrap();
+            proptest::prop_assert_eq!(&tail[..], &data[start..]);
+            proptest::prop_assert_eq!(reader.seek(SeekFrom::Start(at)).unwrap(), at);
+            proptest::prop_assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), (data.len() - start) as u64);
+        }
+    }
+
+    #[test]
+    fn zip_slip_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("evil.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("../evil.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"x").unwrap();
+        zip.finish().unwrap();
+        let layout = Layout {
+            root: dir.path().into(),
+            cache: dir.path().into(),
+        };
+        assert!(
+            extract(
+                &layout,
+                Method::Zip,
+                &archive,
+                &dir.path().join("dest"),
+                None,
+                &|_, _| {}
+            )
+            .is_err()
+        );
+        assert!(!dir.path().join("evil.txt").exists());
+    }
+}

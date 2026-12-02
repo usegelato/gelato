@@ -1,0 +1,32 @@
+# Contributing
+
+## Tests
+
+`just check` must pass before a commit; it runs formatting, clippy, `cargo deny` and all
+tests. Behaviour changes come with tests, and bug fixes with a test that failed before:
+
+- pure logic with a rule that holds for every input: a proptest next to the code;
+- anything a user does: an end-to-end test in `crates/gelato/tests/` (see `tests/common` for
+  the scratch world and local HTTP server).
+
+`just coverage` reports line coverage per file; CI requires 80 % for the total and for every
+file. `just coverage-html` then shows which lines no test reaches. Both need
+`rustup component add llvm-tools-preview` and `cargo binstall cargo-llvm-cov`.
+
+## Dead code
+
+`gelato` is a binary crate with no library, so nothing counts as public API and the compiler
+reports every unused function, type and field; `just lint` turns that into an error. Delete
+dead code rather than silencing it: a function used only by tests is dead too. Unused
+dependencies fail `just check` through `cargo shear` (`cargo binstall cargo-shear`).
+
+## Commits
+
+Make atomic commits: each commit is one self-contained change that builds and passes
+`just check` on its own.
+
+- One logical change per commit. Keep refactors, formatting and behaviour changes in separate
+  commits.
+- Don't mix unrelated fixes; split them with `git add -p`.
+- The message says what changed and why, so the commit can be reviewed, reverted or bisected
+  alone.

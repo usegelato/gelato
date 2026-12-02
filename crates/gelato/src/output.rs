@@ -1,0 +1,252 @@
+//! Terminal output in uv's style.
+//!
+//! Data (lists, paths, manifests) goes to stdout; everything else goes to stderr, so output
+//! pipes cleanly. `--quiet` hides progress and status lines, never warnings or errors.
+//!
+//! Every stderr line goes through one `MultiProgress`, so lines printed while bars or spinners
+//! are on screen appear above them instead of through them. Bars are drawn only on a terminal.
+
+use std::fmt::Display;
+use std::io::Write as _;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Duration;
+
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use owo_colors::OwoColorize;
+
+static VERBOSITY: AtomicU8 = AtomicU8::new(NORMAL);
+const QUIET: u8 = 0;
+const NORMAL: u8 = 1;
+const VERBOSE: u8 = 2;
+
+const TICK: Duration = Duration::from_millis(100);
+
+/// Created on first use, after `set_verbosity`.
+static BARS: LazyLock<MultiProgress> = LazyLock::new(|| {
+    if quiet() {
+        MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
+    } else {
+        MultiProgress::new()
+    }
+});
+
+pub fn set_verbosity(quiet: bool, verbose: bool) {
+    let level = if quiet {
+        QUIET
+    } else if verbose {
+        VERBOSE
+    } else {
+        NORMAL
+    };
+    VERBOSITY.store(level, Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn quiet() -> bool {
+    VERBOSITY.load(Ordering::Relaxed) == QUIET
+}
+
+#[must_use]
+pub fn verbose() -> bool {
+    VERBOSITY.load(Ordering::Relaxed) == VERBOSE
+}
+
+/// Prints a line to stderr above any bars.
+fn line(text: impl Display) {
+    BARS.suspend(|| anstream::eprintln!("{text}"));
+}
+
+/// A plain status line.
+pub fn info(message: impl Display) {
+    if !quiet() {
+        line(message);
+    }
+}
+
+/// Extra detail shown with `--verbose`.
+pub fn detail(message: impl Display) {
+    if verbose() {
+        line(message.dimmed());
+    }
+}
+
+/// Output of a program gelato runs (manifest scripts, installers), indented under its source.
+pub fn program_output(text: &str) {
+    if !quiet() {
+        line(format_args!("  {text}"));
+    }
+}
+
+/// What a failed program printed, shown even with `--quiet` because it explains the error.
+pub fn failed_program(title: &str, lines: &[String]) {
+    line(format_args!("{}", format!("{title} printed:").bold()));
+    for text in lines {
+        line(format_args!("  {text}"));
+    }
+}
+
+/// `Installed 2 apps in 1.23s`
+pub fn summary(message: impl Display, elapsed: Duration) {
+    if !quiet() {
+        line(format_args!(
+            "{message} {}",
+            format!("in {}", format_duration(elapsed)).dimmed()
+        ));
+    }
+}
+
+pub enum Change {
+    Added,
+    Removed,
+    Updated,
+}
+
+/// ` + git 2.47.1`, ` - foo 1.0`, ` ~ 7zip 24.08 -> 24.09`
+pub fn change(kind: &Change, app: &str, detail: impl Display) {
+    if quiet() {
+        return;
+    }
+    let sign = match kind {
+        Change::Added => "+".green().bold().to_string(),
+        Change::Removed => "-".red().bold().to_string(),
+        Change::Updated => "~".yellow().bold().to_string(),
+    };
+    line(format_args!(" {sign} {} {}", app.bold(), detail.dimmed()));
+}
+
+pub fn warn(message: impl Display) {
+    line(format_args!(
+        "{}{} {message}",
+        "warning".yellow().bold(),
+        ":".bold()
+    ));
+}
+
+/// `error: ...` with a `Caused by:` line per cause.
+pub fn error(err: &anyhow::Error) {
+    line(format_args!("{}{} {err}", "error".red().bold(), ":".bold()));
+    for cause in err.chain().skip(1) {
+        line(format_args!(
+            "  {}{} {cause}",
+            "Caused by".red().bold(),
+            ":".bold()
+        ));
+    }
+}
+
+/// Asks a yes/no question on the terminal; anything but `y` is no. Bars pause meanwhile.
+pub fn confirm(question: &str) -> std::io::Result<bool> {
+    BARS.suspend(|| {
+        eprint!("{question} [y/N] ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        Ok(answer.trim().eq_ignore_ascii_case("y"))
+    })
+}
+
+/// A spinner with a message, for work of unknown length.
+pub fn spinner(message: impl Into<String>) -> ProgressBar {
+    let bar = BARS.add(ProgressBar::new_spinner());
+    bar.set_style(style("{spinner:.cyan} {msg}"));
+    bar.set_message(message.into());
+    bar.enable_steady_tick(TICK);
+    bar
+}
+
+/// A download: a spinner with the bytes so far until the size is known (`set_total`), then a bar.
+pub fn download_bar(name: &str) -> ProgressBar {
+    let bar = BARS.add(ProgressBar::no_length());
+    bar.set_style(style("{spinner:.cyan} {msg:24!} {bytes:>10}"));
+    bar.set_message(name.to_owned());
+    bar.enable_steady_tick(TICK);
+    bar
+}
+
+/// Switches a download bar to show progress towards `total` bytes.
+pub fn set_total(bar: &ProgressBar, total: u64) {
+    if bar.length() != Some(total) {
+        bar.set_style(
+            style("{spinner:.cyan} {msg:24!} {bar:30.cyan/dim} {bytes:>10}/{total_bytes:10} {bytes_per_sec:>12}")
+                .progress_chars(BAR),
+        );
+        bar.set_length(total);
+    }
+}
+
+/// The line that shows what's happening to one app: `⠙ git 2.47.1 extracting dl.7z`. It
+/// disappears when dropped; the summary that follows says what was done.
+pub struct Activity {
+    bar: ProgressBar,
+    counting: AtomicBool,
+}
+
+pub fn activity(label: impl Display) -> Activity {
+    let bar = BARS.add(ProgressBar::new_spinner());
+    bar.set_style(step_style());
+    bar.set_prefix(label.to_string());
+    bar.enable_steady_tick(TICK);
+    Activity {
+        bar,
+        counting: AtomicBool::new(false),
+    }
+}
+
+impl Activity {
+    /// Shows the current step.
+    pub fn step(&self, step: impl Display) {
+        if self.counting.swap(false, Ordering::Relaxed) {
+            self.bar.set_style(step_style());
+            self.bar.unset_length();
+        }
+        self.bar.set_message(step.to_string());
+    }
+
+    /// Shows progress through the current step's `total` items, such as files extracted.
+    pub fn items(&self, done: u64, total: u64) {
+        if !self.counting.swap(true, Ordering::Relaxed) {
+            self.bar.set_style(
+                style("{spinner:.cyan} {prefix:.bold} {msg} {bar:30.cyan/dim} {pos}/{len}")
+                    .progress_chars(BAR),
+            );
+        }
+        self.bar.set_length(total);
+        self.bar.set_position(done);
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        self.bar.finish_and_clear();
+    }
+}
+
+fn step_style() -> ProgressStyle {
+    style("{spinner:.cyan} {prefix:.bold} {msg}")
+}
+
+/// A thin line: the done part in the bar's color, the rest of the track dimmed.
+const BAR: &str = "──";
+
+fn style(template: &str) -> ProgressStyle {
+    ProgressStyle::with_template(template).expect("valid template")
+}
+
+fn format_duration(d: Duration) -> String {
+    if d.as_secs() >= 1 {
+        format!("{:.2}s", d.as_secs_f64())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+/// `1 app`, `2 apps`
+#[must_use]
+pub fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}

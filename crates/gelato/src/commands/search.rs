@@ -1,0 +1,98 @@
+use anyhow::Result;
+use serde::Deserialize;
+
+use crate::bucket::Bucket;
+use crate::ctx::Ctx;
+use crate::manifest::{List, Pair};
+
+/// Just what search shows; skips parsing (and validating) whole manifests.
+#[derive(Deserialize)]
+struct Summary {
+    version: String,
+    #[serde(default)]
+    bin: List<Pair>,
+    #[serde(default)]
+    architecture: std::collections::BTreeMap<String, ArchBins>,
+}
+
+#[derive(Deserialize)]
+struct ArchBins {
+    #[serde(default)]
+    bin: List<Pair>,
+}
+
+/// `search [query]`: a case-insensitive regex over app names and command names.
+pub fn run(ctx: &Ctx, query: Option<&str>) -> Result<()> {
+    let pattern = regex::RegexBuilder::new(query.unwrap_or(""))
+        .case_insensitive(true)
+        .build()?;
+    let buckets = Bucket::all(&ctx.layout)?;
+    // Buckets are independent: read them in parallel.
+    let results: Vec<Result<Vec<Vec<String>>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = buckets
+            .iter()
+            .map(|bucket| scope.spawn(|| search(bucket, &pattern)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("search panicked"))
+            .collect()
+    });
+    let mut rows = Vec::new();
+    for result in results {
+        rows.extend(result?);
+    }
+    if rows.is_empty() {
+        crate::output::info("No matches found");
+        return Ok(());
+    }
+    super::table(&["Name", "Version", "Source", "Binaries"], &rows);
+    Ok(())
+}
+
+fn search(bucket: &Bucket, pattern: &regex::Regex) -> Result<Vec<Vec<String>>> {
+    let mut rows = Vec::new();
+    for entry in bucket.manifests()? {
+        let Ok(summary) =
+            serde_json::from_str::<Summary>(entry.json.trim_start_matches('\u{feff}'))
+        else {
+            continue;
+        };
+        let bins = summary
+            .bin
+            .iter()
+            .chain(summary.architecture.values().flat_map(|a| a.bin.iter()));
+        let mut commands: Vec<String> = bins
+            .map(|pair| {
+                let (target, alias) = match pair {
+                    Pair::One(target) => (target.as_str(), None),
+                    Pair::Many(parts) => (parts.first().map_or("", String::as_str), parts.get(1)),
+                };
+                alias.cloned().unwrap_or_else(|| command_name(target))
+            })
+            .filter(|c| pattern.is_match(c))
+            .collect();
+        commands.dedup();
+        if pattern.is_match(&entry.name) || !commands.is_empty() {
+            let shown = if pattern.is_match(&entry.name) {
+                Vec::new()
+            } else {
+                commands
+            };
+            rows.push(vec![
+                entry.name,
+                summary.version,
+                bucket.name.clone(),
+                shown.join(" | "),
+            ]);
+        }
+    }
+    Ok(rows)
+}
+
+fn command_name(target: &str) -> String {
+    let file = target.rsplit(['/', '\\']).next().unwrap_or(target);
+    file.rsplit_once('.')
+        .map_or(file, |(stem, _)| stem)
+        .to_owned()
+}
