@@ -373,20 +373,7 @@ fn install_from_a_manifest_path_or_url() {
 #[test]
 fn architecture_specific_downloads() {
     let world = World::new();
-    let (url64, hash64) = world.serve("/x64.zip", zip(&[("arch.cmd", b"@echo 64bit\r\n")]));
-    let (url86, hash86) = world.serve("/x86.zip", zip(&[("arch.cmd", b"@echo 32bit\r\n")]));
-    world.manifest(
-        "local",
-        "arch",
-        &json!({
-            "version": "1",
-            "bin": "arch.cmd",
-            "architecture": {
-                "64bit": { "url": url64, "hash": hash64 },
-                "32bit": { "url": url86, "hash": hash86 }
-            }
-        }),
-    );
+    world.manifest("local", "arch", &two_arch_app(&world));
     world.ok(&["install", "arch", "--arch", "32bit"]);
     assert_eq!(run_cmd(&world.shims().join("arch.cmd")), "32bit");
     assert!(
@@ -548,4 +535,57 @@ fn setup_run_from_the_installed_copy_only_repairs() {
     world.set_env_var("PATH", "");
     setup(&world.current("gelato").join("gelato.exe"));
     assert_eq!(world.path_entries(), [world.shims().display().to_string()]);
+}
+
+/// A manifest with 32- and 64-bit downloads; each command prints its architecture.
+fn two_arch_app(world: &World) -> Value {
+    let (url64, hash64) = world.serve("/a64.zip", zip(&[("arch.cmd", b"@echo 64bit\r\n")]));
+    let (url32, hash32) = world.serve("/a32.zip", zip(&[("arch.cmd", b"@echo 32bit\r\n")]));
+    json!({
+        "version": "1",
+        "bin": "arch.cmd",
+        "architecture": {
+            "64bit": { "url": url64, "hash": hash64 },
+            "32bit": { "url": url32, "hash": hash32 }
+        }
+    })
+}
+
+#[test]
+fn scoopfiles_carry_architecture_and_settings_but_not_credentials() {
+    let old = World::new();
+    let manifest = two_arch_app(&old);
+    old.manifest("local", "arch", &manifest);
+    // 32-bit differs from the machine on x64 and ARM64 alike, so it is recorded.
+    old.ok(&["install", "arch", "--arch", "32bit"]);
+    old.ok(&["config", "use_lessmsi", "true"]);
+    old.set_config("gh_token", json!("secret"));
+    let export = old.ok(&["export", "--config"]).stdout;
+    let mut scoopfile: Value = serde_json::from_str(&export).unwrap();
+    assert_eq!(scoopfile["apps"][0]["Info"], "32bit");
+    assert!(
+        scoopfile["config"].get("gh_token").is_none(),
+        "credentials stay home"
+    );
+    assert!(scoopfile["config"].get("proxy").is_none());
+
+    // A new machine imports it from a URL; an app that can't be found fails on its own.
+    scoopfile["apps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "Name": "missing", "Source": "local" }));
+    let new = World::new();
+    new.manifest("local", "arch", &manifest);
+    new.server
+        .put("/scoopfile.json", scoopfile.to_string().into_bytes());
+    let run = new.fails(&["import", &new.server.url("/scoopfile.json")]);
+    assert!(run.stderr.contains("couldn't import 'missing'"), "{run}");
+    assert!(run.stderr.contains("1 of 2 apps"), "{run}");
+    assert_eq!(run_cmd(&new.shims().join("arch.cmd")), "32bit");
+    assert_eq!(new.config()["use_lessmsi"], json!(true));
+    assert_eq!(
+        new.config()["proxy"],
+        "none",
+        "local settings not in the file stay"
+    );
 }
