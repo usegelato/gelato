@@ -1,3 +1,8 @@
+# Link the C runtime statically: Windows doesn't ship VCRUNTIME140.dll, and without it
+# gelato.exe and every shim fail to start (STATUS_DLL_NOT_FOUND).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [alias]
 # Clippy on every crate and target; warnings are errors. Lint levels live in Cargo.toml.
 lint = "clippy --workspace --all-targets -- -D warnings"

@@ -29,6 +29,14 @@ use clap::Parser;
 
 use crate::cli::Cli;
 
+// `.cargo/config.toml` links the C runtime statically. Without it the exe needs
+// VCRUNTIME140.dll, which Windows doesn't ship, and fails to start (STATUS_DLL_NOT_FOUND).
+#[cfg(target_env = "msvc")]
+const _: () = assert!(
+    cfg!(target_feature = "crt-static"),
+    "build with +crt-static"
+);
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     output::set_verbosity(cli.quiet, cli.verbose);
