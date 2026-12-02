@@ -30,3 +30,25 @@ Make atomic commits: each commit is one self-contained change that builds and pa
 - Don't mix unrelated fixes; split them with `git add -p`.
 - The message says what changed and why, so the commit can be reviewed, reverted or bisected
   alone.
+
+## Releases
+
+CI checks every push to `main` but publishes nothing. A release comes from pushing a version
+tag:
+
+1. Bump `version` in the workspace `Cargo.toml` and commit it.
+2. Wait for CI to pass on that commit.
+3. Tag it and push the tag:
+
+   ```powershell
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+The release workflow (`.github/workflows/release.yml`) checks that the tag matches the crate
+version, builds both targets with `just dist`, and publishes a GitHub release with
+`gelato-<target>.zip` for each and notes generated from the commits. `gelato update` and
+`install.ps1` pick it up from there.
+
+The workflow builds whatever the tag points at and doesn't re-run the tests, so only tag a
+commit whose CI is green.
