@@ -2,11 +2,12 @@
 //!
 //! Reads Scoop's format (`path = "C:\..."` and an optional `args = ...` line) and passes its
 //! own command line through untouched, so quoting survives. Stdio is inherited, Ctrl+C goes
-//! to the program, and the program's exit code becomes the shim's.
+//! to the program, the program ends if the shim is killed, and its exit code becomes the shim's.
 
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode};
 
 // `.cargo/config.toml` links the C runtime statically. Without it the exe needs
 // VCRUNTIME140.dll, which Windows doesn't ship, and fails to start (STATUS_DLL_NOT_FOUND).
@@ -45,9 +46,13 @@ fn run() -> Result<ExitCode, String> {
     }
 
     ignore_ctrl_c();
-    let status = command
-        .status()
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("can't run {}: {e}", target.display()))?;
+    end_with_shim(&child);
+    let status = child
+        .wait()
+        .map_err(|e| format!("can't wait for {}: {e}", target.display()))?;
     // Exit codes are 32-bit on Windows; ExitCode only takes a u8, so exit directly.
     std::process::exit(status.code().unwrap_or(1));
 }
@@ -95,6 +100,43 @@ fn command_line() -> String {
     }
 }
 
+/// Puts the program in a job that ends it when the shim ends, so a killed shim (an editor
+/// stopping a language server, a CI timeout) doesn't leave the program running on its own.
+/// Processes the program starts break away from the job: a server it launches in the
+/// background outlives the shim as it would outlive the program. Best effort: without the job,
+/// the program still runs.
+#[allow(unsafe_code)]
+fn end_with_shim(child: &Child) {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    let size = u32::try_from(size_of_val(&limits)).expect("small struct");
+    // SAFETY: the limits struct is valid for the size passed and outlives the call, and the
+    // child's handle is open while `child` lives. The job handle is never closed on purpose:
+    // Windows closes it when the shim exits, however it exits, and that ends the program.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size,
+        ) != 0
+        {
+            AssignProcessToJobObject(job, child.as_raw_handle());
+        }
+    }
+}
+
 /// Ctrl+C reaches the child through the shared console; the shim just waits for it to exit.
 #[allow(unsafe_code)]
 fn ignore_ctrl_c() {
@@ -116,6 +158,19 @@ mod tests {
         assert_eq!(args, Some("--flag \"a b\""));
         assert_eq!(parse("path = C:\\x.exe").unwrap().1, None);
         assert!(parse("args = x").is_none());
+    }
+
+    /// The program runs normally in its job. (`tests/launch.rs` checks from outside that the job
+    /// ends it with the shim. A shim that launches its program leaves through
+    /// `std::process::exit`, which writes no coverage data, so this runs the function here.)
+    #[test]
+    fn programs_in_the_job_run_normally() {
+        let mut child = Command::new(r"C:\Windows\System32\cmd.exe")
+            .args(["/c", "ping -n 2 127.0.0.1 >nul & exit 7"])
+            .spawn()
+            .unwrap();
+        end_with_shim(&child);
+        assert_eq!(child.wait().unwrap().code(), Some(7));
     }
 
     #[test]

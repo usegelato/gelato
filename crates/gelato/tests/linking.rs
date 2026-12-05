@@ -218,11 +218,15 @@ fn a_file_held_open_blocks_the_update_and_nothing_breaks() {
     use std::os::windows::fs::OpenOptionsExt;
 
     let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    // The old version's uninstall steps can't be undone: they mustn't run unless the swap can.
+    let marker = world.dir.path().join("uninstalled.txt");
+    let pre_uninstall = format!("Set-Content -LiteralPath '{}' ran", marker.display());
     app(
         &world,
         "held",
         &[("data.txt", b"1"), ("run.cmd", b"@echo held 1\r\n")],
-        &json!({ "bin": "run.cmd" }),
+        &json!({ "bin": "run.cmd", "pre_uninstall": pre_uninstall }),
     );
     world.ok(&["install", "held"]);
     app(
@@ -241,11 +245,49 @@ fn a_file_held_open_blocks_the_update_and_nothing_breaks() {
     let run = world.fails(&["update", "held"]);
     drop(file);
     assert!(run.stderr.contains("in use"), "{run}");
+    assert!(!marker.exists(), "pre_uninstall ran: {run}");
     assert_eq!(run_cmd(&world.shims().join("run.cmd")), "held 1");
     assert_eq!(World::names(&world.apps().join("held")), ["current"]);
 
     world.ok(&["update", "held"]);
+    assert!(marker.exists());
     assert_eq!(run_cmd(&world.shims().join("run.cmd")), "held 2");
+}
+
+/// An uninstall either removes the app completely or changes nothing: a file held open stops
+/// it before the uninstall steps run.
+#[test]
+fn a_file_held_open_blocks_the_uninstall_and_nothing_breaks() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let marker = world.dir.path().join("uninstalled.txt");
+    let pre_uninstall = format!("Set-Content -LiteralPath '{}' ran", marker.display());
+    app(
+        &world,
+        "held",
+        &[("data.txt", b"1"), ("run.cmd", b"@echo held\r\n")],
+        &json!({ "bin": "run.cmd", "pre_uninstall": pre_uninstall }),
+    );
+    world.ok(&["install", "held"]);
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(world.current("held").join("data.txt"))
+        .unwrap();
+    let run = world.fails(&["uninstall", "held"]);
+    drop(file);
+    assert!(run.stderr.contains("in use"), "{run}");
+    assert!(!marker.exists(), "pre_uninstall ran: {run}");
+    assert_eq!(run_cmd(&world.shims().join("run.cmd")), "held");
+    assert_eq!(World::names(&world.apps()), ["held"]);
+
+    world.ok(&["uninstall", "held"]);
+    assert!(marker.exists());
+    assert!(!world.shims().join("run.cmd").exists());
+    assert_eq!(World::names(&world.apps()), Vec::<String>::new());
 }
 
 #[test]
@@ -336,6 +378,44 @@ fn server_errors_are_reported() {
             .unwrap(),
     );
     assert!(!run.success, "{run}");
+}
+
+#[test]
+fn interrupted_downloads_are_retried_and_resumed() {
+    let world = World::new();
+    let archive = zip(&[("tool.cmd", b"@echo tool\r\n"), ("big.bin", &[7; 4096])]);
+    let (url, hash) = world.serve("/flaky.zip", archive);
+    world.manifest(
+        "local",
+        "flaky",
+        &json!({ "version": "1", "url": url, "hash": hash, "bin": "tool.cmd" }),
+    );
+    world.server.fail_next("/flaky.zip", 2);
+    let run = world.ok(&["install", "flaky"]);
+    assert!(run.stderr.contains("retrying (2/4)"), "{run}");
+    assert_eq!(world.server.hits("/flaky.zip"), 3);
+    let resumed = world.server.headers("/flaky.zip");
+    assert!(
+        resumed
+            .iter()
+            .any(|h| h.to_ascii_lowercase().starts_with("range: bytes=")),
+        "{resumed:?}"
+    );
+    assert_eq!(run_cmd(&world.shims().join("tool.cmd")), "tool");
+
+    // A server that keeps failing is given up on; a 404 isn't retried.
+    world.ok(&["uninstall", "flaky"]);
+    world.server.fail_next("/flaky.zip", 10);
+    let run = world.fails(&["install", "flaky"]);
+    assert!(run.stderr.contains("download of"), "{run}");
+    assert_eq!(world.server.hits("/flaky.zip"), 3 + 4);
+    world.manifest(
+        "local",
+        "gone",
+        &json!({ "version": "1", "url": world.server.url("/gone.zip"), "hash": "0".repeat(64) }),
+    );
+    world.fails(&["install", "gone"]);
+    assert_eq!(world.server.hits("/gone.zip"), 1);
 }
 
 #[test]

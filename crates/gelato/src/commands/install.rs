@@ -91,9 +91,22 @@ pub fn download(ctx: &Ctx, apps: &[String], force: bool, fetch: &FetchArgs) -> R
         use_cache: !force && !fetch.no_cache,
         check_hash: !fetch.skip_hash_check,
     };
-    let paths = download::fetch(ctx.http()?, &ctx.layout.cache, &requests, options)?;
-    for path in paths {
-        anstream::println!("{}", path.display());
+    let results = download::fetch(ctx.http()?, &ctx.layout.cache, &requests, options);
+    let mut failed = 0;
+    for (request, result) in requests.iter().zip(results) {
+        match result {
+            Ok(path) => anstream::println!("{}", path.display()),
+            Err(err) => {
+                failed += 1;
+                output::error(&err.context(format!("failed to download '{}'", request.app)));
+            }
+        }
+    }
+    if failed > 0 {
+        bail!(
+            "{failed} of {} failed",
+            output::count(requests.len(), "download")
+        );
     }
     Ok(())
 }

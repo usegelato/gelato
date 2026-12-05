@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -54,12 +54,7 @@ impl Task {
 
 /// Plans installing `queries` and their missing dependencies, dependencies first.
 pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<Vec<Task>> {
-    let mut planner = Planner {
-        ctx,
-        options,
-        tasks: Vec::new(),
-        visiting: Vec::new(),
-    };
+    let mut planner = Planner::new(ctx, options);
     for query in queries {
         let found = lookup::find(ctx, query)?;
         if let Some(installed) = Installed::read(&ctx.layout, &found.name)? {
@@ -76,31 +71,37 @@ pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<V
     Ok(planner.tasks)
 }
 
-/// Plans an update of an installed app (plus any dependencies it now lacks).
-pub fn plan_update(
-    ctx: &Ctx,
-    previous: Installed,
-    found: Found,
-    options: Options,
-) -> Result<Vec<Task>> {
-    let mut planner = Planner {
-        ctx,
-        options,
-        tasks: Vec::new(),
-        visiting: Vec::new(),
-    };
-    planner.add(found, Some(previous))?;
-    Ok(planner.tasks)
-}
-
-struct Planner<'a> {
+/// Orders tasks dependencies first, each app once: apps that share a missing dependency get one
+/// install of it.
+pub struct Planner<'a> {
     ctx: &'a Ctx,
     options: Options,
     tasks: Vec<Task>,
     visiting: Vec<String>,
 }
 
-impl Planner<'_> {
+impl<'a> Planner<'a> {
+    #[must_use]
+    pub fn new(ctx: &'a Ctx, options: Options) -> Self {
+        Self {
+            ctx,
+            options,
+            tasks: Vec::new(),
+            visiting: Vec::new(),
+        }
+    }
+
+    /// Plans an update of an installed app (plus any dependencies it now lacks). On error, the
+    /// dependencies planned before it stay planned.
+    pub fn update(&mut self, previous: Installed, found: Found) -> Result<()> {
+        self.add(found, Some(previous))
+    }
+
+    #[must_use]
+    pub fn into_tasks(self) -> Vec<Task> {
+        self.tasks
+    }
+
     fn add(&mut self, found: Found, previous: Option<Installed>) -> Result<()> {
         let key = found.name.to_ascii_lowercase();
         if self
@@ -126,20 +127,27 @@ impl Planner<'_> {
             .with_context(|| format!("'{}' doesn't support {preferred}", found.name))?;
 
         if !self.options.independent {
+            // Pop even on error: the planner goes on with the next app.
             self.visiting.push(key);
-            for dependency in dependencies(&self.ctx.layout, &found.manifest, arch)? {
-                let dep = lookup::find(self.ctx, &dependency)?;
-                if Installed::read(&self.ctx.layout, &dep.name)?.is_none() {
-                    self.add(dep, None)?;
-                }
-            }
+            let planned = self.add_dependencies(&found.manifest, arch);
             self.visiting.pop();
+            planned?;
         }
         self.tasks.push(Task {
             found,
             arch,
             previous,
         });
+        Ok(())
+    }
+
+    fn add_dependencies(&mut self, manifest: &Manifest, arch: Arch) -> Result<()> {
+        for dependency in dependencies(&self.ctx.layout, manifest, arch)? {
+            let dep = lookup::find(self.ctx, &dependency)?;
+            if Installed::read(&self.ctx.layout, &dep.name)?.is_none() {
+                self.add(dep, None)?;
+            }
+        }
         Ok(())
     }
 }
@@ -182,61 +190,63 @@ pub fn dependencies(layout: &Layout, manifest: &Manifest, arch: Arch) -> Result<
     Ok(deps)
 }
 
-/// Downloads everything, then installs or updates each task in order.
+/// Downloads everything, then installs or updates each task in order. A task that fails (in
+/// review, download or install) doesn't stop the others.
 /// Returns how many tasks succeeded; failures are reported as they happen.
 pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
     if tasks.is_empty() {
         return Ok(0);
     }
     let start = Instant::now();
-    let mut approved = Vec::new();
+    let mut ready = Vec::new();
     for task in tasks {
-        match approve_scripts(
-            &task.found,
-            &task.fields(),
-            task.previous.as_ref().map(|p| &p.info),
-        ) {
-            Ok(digest) => approved.push((task, digest)),
+        let prepared = task.fields().downloads().and_then(|downloads| {
+            let digest = approve_scripts(
+                &task.found,
+                &task.fields(),
+                task.previous.as_ref().map(|p| &p.info),
+            )?;
+            Ok((downloads, digest))
+        });
+        match prepared {
+            Ok((downloads, digest)) => ready.push((task, downloads, digest)),
             Err(err) => output::error(&err.context(format!("skipping '{}'", task.found.name))),
         }
     }
 
-    let requests: Vec<Request> = approved
+    let requests: Vec<Request> = ready
         .iter()
-        .map(|(task, _)| {
-            Ok(task
-                .fields()
-                .downloads()?
-                .into_iter()
-                .map(|download| Request {
-                    app: task.found.name.clone(),
-                    version: task.found.manifest.version.clone(),
-                    download,
-                    cookies: task.found.manifest.cookie.clone(),
-                }))
+        .flat_map(|(task, downloads, _)| {
+            downloads.iter().map(|download| Request {
+                app: task.found.name.clone(),
+                version: task.found.manifest.version.clone(),
+                download: download.clone(),
+                cookies: task.found.manifest.cookie.clone(),
+            })
         })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
         .collect();
     let download_options = download::Options {
         use_cache: options.use_cache,
         check_hash: options.check_hash,
     };
-    let paths = download::fetch(ctx.http()?, &ctx.layout.cache, &requests, download_options)?;
+    let mut fetched =
+        download::fetch(ctx.http()?, &ctx.layout.cache, &requests, download_options).into_iter();
 
-    let mut paths = paths.into_iter();
     let mut done = Vec::new();
-    for (task, approved_scripts) in approved {
-        let count = task.fields().url.len();
-        let files: Vec<PathBuf> = paths.by_ref().take(count).collect();
+    for (task, downloads, approved_scripts) in ready {
+        // Take all of this task's results before looking at them, to stay aligned.
+        let files: Vec<Result<PathBuf>> = fetched.by_ref().take(downloads.len()).collect();
         let name = task.found.name.clone();
         let verb = if task.previous.is_some() {
             "update"
         } else {
             "install"
         };
-        match apply(ctx, &task, &files, options, approved_scripts) {
+        let applied = files
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .and_then(|files| apply(ctx, &task, &files, options, approved_scripts));
+        match applied {
             Ok(()) => done.push(task),
             Err(err) => {
                 // A failed first install leaves an empty folder behind; it holds nothing.
@@ -376,7 +386,9 @@ fn apply(
         "install"
     };
     if let Some(previous) = &task.previous {
+        // Its uninstaller can't be undone: check first that the swap will be able to move it.
         let result = ensure_not_running(layout, name)
+            .and_then(|()| ensure_movable(&app_dir).map_err(|err| in_use_error(layout, name, err)))
             .and_then(|()| uninstall_hooks_and_unlink(ctx, previous, "update", &activity));
         if let Err(err) = result {
             relink(ctx, previous);
@@ -385,18 +397,14 @@ fn apply(
         }
     }
 
-    // 3. Swap. A crash between the two renames is repaired by `recover` next time.
-    let backup = app_dir.join(BACKUP);
-    if std::fs::symlink_metadata(&current).is_ok()
-        && let Err(err) = std::fs::rename(&current, &backup)
-    {
+    // 3. Swap.
+    if let Err(err) = swap(&app_dir) {
         if let Some(previous) = &task.previous {
             relink(ctx, previous);
         }
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(in_use_error(layout, name, err.into()));
+        return Err(in_use_error(layout, name, err));
     }
-    std::fs::rename(&staging, &current).context("can't move the new version into place")?;
 
     // 4. Integrate the new version; on failure put the old one back.
     let integrated = integrate(ctx, task, &file_names, cmd, &activity).and_then(|()| {
@@ -428,6 +436,39 @@ fn apply(
     Ok(())
 }
 
+/// Moves `.new` into place as `current`, the old version (if any) to `.old`. On failure the old
+/// version is back in `current`; a crash between the renames is repaired by `recover`.
+fn swap(app_dir: &Path) -> Result<()> {
+    let current = app_dir.join("current");
+    let backup = app_dir.join(BACKUP);
+    let had_current = std::fs::symlink_metadata(&current).is_ok();
+    if had_current {
+        rename_retrying(&current, &backup)?;
+    }
+    if let Err(err) = rename_retrying(&app_dir.join(STAGING), &current) {
+        if had_current {
+            rename_retrying(&backup, &current).with_context(|| {
+                format!(
+                    "can't put the previous version back from {}",
+                    backup.display()
+                )
+            })?;
+        }
+        return Err(err).context("can't move the new version into place");
+    }
+    Ok(())
+}
+
+/// Checks that `current` can be moved, by renaming it to `.old` and back: a file open in it (an
+/// editor, an Explorer window) prevents that. Should the way back fail, `recover` repairs it.
+fn ensure_movable(app_dir: &Path) -> Result<()> {
+    let current = app_dir.join("current");
+    let backup = app_dir.join(BACKUP);
+    rename_retrying(&current, &backup)?;
+    rename_retrying(&backup, &current)
+        .with_context(|| format!("can't move {} back", current.display()))
+}
+
 /// Undoes a failed integration: removes the new version and puts the previous one back.
 fn roll_back(ctx: &Ctx, task: &Task, err: anyhow::Error) -> anyhow::Error {
     let layout = &ctx.layout;
@@ -443,7 +484,7 @@ fn roll_back(ctx: &Ctx, task: &Task, err: anyhow::Error) -> anyhow::Error {
     let _ = app.unlink();
     let _ = std::fs::remove_dir_all(&current);
     if let Some(previous) = &task.previous
-        && std::fs::rename(layout.app(name).join(BACKUP), &current).is_ok()
+        && rename_retrying(&layout.app(name).join(BACKUP), &current).is_ok()
     {
         relink(ctx, previous);
         return err.context(format!("rolled back to {name} {}", previous.version()));
@@ -549,11 +590,29 @@ fn integrate(
 pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool) -> Result<()> {
     let layout = &ctx.layout;
     ensure_not_running(layout, &app.name)?;
+    // The app's folder leaves in one rename, after the uninstall steps; check first that it
+    // can, so a file in use stops the uninstall before anything is undone.
+    let app_dir = layout.app(&app.name);
+    let trash = tempfile::Builder::new()
+        .prefix(TRASH)
+        .tempdir_in(layout.apps())?;
+    let trashed = trash.path().join(&app.name);
+    rename_retrying(&app_dir, &trashed)
+        .and_then(|()| rename_retrying(&trashed, &app_dir))
+        .map_err(|err| in_use_error(layout, &app.name, err.into()))?;
+
     let activity = output::activity(format!("{} {}", app.name, app.version()));
     uninstall_hooks_and_unlink(ctx, app, "uninstall", &activity)?;
-    let app_dir = layout.app(&app.name);
     activity.step("removing files");
-    std::fs::remove_dir_all(&app_dir).map_err(|err| in_use_error(layout, &app.name, err.into()))?;
+    rename_retrying(&app_dir, &trashed)
+        .map_err(|err| in_use_error(layout, &app.name, err.into()))?;
+    let leftover = trash.path().to_path_buf();
+    if let Err(err) = trash.close() {
+        output::warn(format!(
+            "couldn't remove all of {}: {err}",
+            leftover.display()
+        ));
+    }
     let arch = app.info.arch().unwrap_or_else(Arch::system);
     let fields = app.manifest.fields(arch);
     hand_over_commands(layout, &fields.bins().unwrap_or_default());
@@ -786,13 +845,43 @@ fn in_use_error(layout: &Layout, name: &str, err: anyhow::Error) -> anyhow::Erro
     err.context(format!("can't replace '{name}'{hint}"))
 }
 
+/// Prefix of the folders in `apps` that uninstalled apps are moved into to be deleted.
+const TRASH: &str = ".gelato-trash-";
+
+/// How long [`rename_retrying`] waits in all before giving up on a file in use.
+const RENAME_PATIENCE: Duration = Duration::from_millis(1500);
+
+/// Renames, retrying for a moment while something holds a file open. Antivirus scanners and the
+/// search indexer open files right after they are written, and Windows won't move a folder
+/// while a file in it is open; those handles go away within moments, a running app's don't.
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+    const IN_USE: [i32; 2] = [5, 32];
+    let deadline = Instant::now() + RENAME_PATIENCE;
+    let mut delay = Duration::from_millis(25);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(err)
+                if err
+                    .raw_os_error()
+                    .is_some_and(|code| IN_USE.contains(&code))
+                    && Instant::now() + delay < deadline =>
+            {
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Repairs an interrupted transaction: restores `.old` if `current` is missing, drops leftovers.
 fn recover(layout: &Layout, name: &str) -> Result<()> {
     let app_dir = layout.app(name);
     let current = layout.current(name);
     let backup = app_dir.join(BACKUP);
     if backup.exists() && !current.exists() {
-        std::fs::rename(&backup, &current).context("can't restore the previous version")?;
+        rename_retrying(&backup, &current).context("can't restore the previous version")?;
     }
     for leftover in [app_dir.join(STAGING), backup] {
         if leftover.exists() || std::fs::symlink_metadata(&leftover).is_ok() {
@@ -823,7 +912,7 @@ pub fn tidy(layout: &Layout, name: &str) -> Result<()> {
         ensure_not_running(layout, name)?;
         junction::delete(&current)?;
         std::fs::remove_dir(&current)?;
-        if let Err(err) = std::fs::rename(&target, &current) {
+        if let Err(err) = rename_retrying(&target, &current) {
             junction::create(&target, &current)?;
             return Err(in_use_error(layout, name, err.into()));
         }
@@ -932,6 +1021,66 @@ mod tests {
         assert!(!junction::exists(&current).unwrap_or(false));
         assert_eq!(std::fs::read(current.join("demo.exe")).unwrap(), b"new");
         assert_eq!(entries(&app), ["current"]);
+    }
+
+    /// Opens `path` the way an antivirus scanner might: sharing nothing, not even delete.
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn renames_wait_for_a_file_to_be_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("file"), b"x").unwrap();
+
+        let held = hold(&from.join("file"));
+        let start = Instant::now();
+        let err = rename_retrying(&from, &dir.path().join("to")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5), "{err}");
+        assert!(start.elapsed() >= RENAME_PATIENCE / 2);
+
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        rename_retrying(&from, &dir.path().join("to")).unwrap();
+        released.join().unwrap();
+        assert!(dir.path().join("to").join("file").is_file());
+    }
+
+    #[test]
+    fn a_new_version_that_cant_move_leaves_the_old_one_in_place() {
+        let (_root, layout) = scratch();
+        let app = layout.app("demo");
+        std::fs::create_dir_all(layout.current("demo")).unwrap();
+        std::fs::write(layout.current("demo").join("demo.exe"), b"old").unwrap();
+        std::fs::create_dir_all(app.join(STAGING)).unwrap();
+        std::fs::write(app.join(STAGING).join("demo.exe"), b"new").unwrap();
+
+        let held = hold(&app.join(STAGING).join("demo.exe"));
+        let err = swap(&app).unwrap_err();
+        drop(held);
+
+        assert!(format!("{err:#}").contains("new version"), "{err:#}");
+        assert_eq!(
+            std::fs::read(layout.current("demo").join("demo.exe")).unwrap(),
+            b"old"
+        );
+        assert_eq!(entries(&app), [STAGING, "current"]);
+
+        swap(&app).unwrap();
+        assert_eq!(
+            std::fs::read(layout.current("demo").join("demo.exe")).unwrap(),
+            b"new"
+        );
+        assert_eq!(entries(&app), [BACKUP, "current"]);
     }
 
     #[test]

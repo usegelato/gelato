@@ -128,6 +128,78 @@ fn a_bad_download_changes_nothing() {
     assert!(run.stderr.contains("--skip-hash-check"), "{run}");
 }
 
+/// `update *` updates what it can: an app whose download, hash or dependencies fail is
+/// reported, and the command fails at the end.
+#[test]
+fn one_failed_update_doesnt_stop_the_others() {
+    let world = World::new();
+    let simple = |app: &str, version: &str| {
+        let archive = zip(&[("version.txt", version.as_bytes())]);
+        let (url, hash) = world.serve(&format!("/{app}-{version}.zip"), archive);
+        json!({ "version": version, "url": url, "hash": hash })
+    };
+    let apps = ["baddep", "badhash", "good", "missing"];
+    for app in apps {
+        world.manifest("local", app, &simple(app, "1.0"));
+    }
+    world.ok(&[&["install"], &apps[..]].concat());
+
+    world.manifest("local", "good", &simple("good", "2.0"));
+    let mut missing = simple("missing", "2.0");
+    missing["url"] = json!(world.server.url("/gone.zip"));
+    world.manifest("local", "missing", &missing);
+    let mut badhash = simple("badhash", "2.0");
+    badhash["hash"] = json!("sha256:not-a-hash");
+    world.manifest("local", "badhash", &badhash);
+    let mut baddep = simple("baddep", "2.0");
+    baddep["depends"] = json!("nonexistent");
+    world.manifest("local", "baddep", &baddep);
+
+    let run = world.fails(&["update", "*"]);
+    assert!(run.stderr.contains("can't update 'baddep'"), "{run}");
+    assert!(run.stderr.contains("can't update 'badhash'"), "{run}");
+    assert!(run.stderr.contains("failed to update 'missing'"), "{run}");
+    assert!(run.stderr.contains("404"), "{run}");
+    assert!(run.stderr.contains("~ good 1.0 -> 2.0"), "{run}");
+    assert!(run.stderr.contains("3 of 4 apps failed"), "{run}");
+    let version = |app: &str| std::fs::read_to_string(world.current(app).join("version.txt"));
+    assert_eq!(version("good").unwrap(), "2.0");
+    for app in ["baddep", "badhash", "missing"] {
+        assert_eq!(version(app).unwrap(), "1.0", "{app}");
+    }
+
+    // `download` keeps what it could fetch too.
+    let run = world.fails(&["download", "missing", "good"]);
+    assert!(run.stderr.contains("failed to download 'missing'"), "{run}");
+    assert!(run.stdout.contains("good#2.0#"), "{run}");
+}
+
+/// Two updates that newly depend on the same missing app install it once.
+#[test]
+fn updates_share_a_new_dependency() {
+    let world = World::new();
+    let simple = |app: &str, version: &str| {
+        let archive = zip(&[("version.txt", version.as_bytes())]);
+        let (url, hash) = world.serve(&format!("/{app}-{version}.zip"), archive);
+        json!({ "version": version, "url": url, "hash": hash })
+    };
+    for app in ["one", "two"] {
+        world.manifest("local", app, &simple(app, "1.0"));
+    }
+    world.ok(&["install", "one", "two"]);
+
+    world.manifest("local", "shared", &simple("shared", "1.0"));
+    for app in ["one", "two"] {
+        let mut manifest = simple(app, "2.0");
+        manifest["depends"] = json!("shared");
+        world.manifest("local", app, &manifest);
+    }
+    let run = world.ok(&["update", "*"]);
+    assert_eq!(run.stderr.matches("+ shared").count(), 1, "{run}");
+    assert!(run.stderr.contains("Updated 2 apps"), "{run}");
+    assert_eq!(world.server.hits("/shared-1.0.zip"), 1);
+}
+
 #[test]
 fn a_failed_update_rolls_back_to_the_previous_version() {
     let world = World::new();

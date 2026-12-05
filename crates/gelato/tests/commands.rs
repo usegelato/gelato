@@ -214,6 +214,10 @@ fn cache_show_and_rm() {
     assert_eq!(world.server.hits("/demo-1.0.zip"), hits);
     world.ok(&["download", "demo", "--force"]);
     assert_eq!(world.server.hits("/demo-1.0.zip"), hits + 1);
+    // The same file asked for twice is fetched once.
+    let run = world.ok(&["download", "demo", "demo", "--force"]);
+    assert_eq!(world.server.hits("/demo-1.0.zip"), hits + 2);
+    assert_eq!(run.stdout.lines().count(), 2, "{run}");
 
     world.ok(&["cache", "rm", "demo"]);
     assert_eq!(

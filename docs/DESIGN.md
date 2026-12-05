@@ -25,13 +25,20 @@ which under Scoop is the versioned one), and no old versions pile up. Scoop's `m
 
 ```
 download all + verify hashes → extract into apps\<app>\.new
-→ (update) refuse if a program from the app runs; pre_uninstall, uninstaller, unlink, post_uninstall
+→ (update) refuse if a program from the app runs or current can't move;
+  pre_uninstall, uninstaller, unlink, post_uninstall
 → rename current → .old, .new → current
 → pre_install, installer, persist, shims, shortcuts, psmodule, env, post_install
 → write receipts → delete everything in apps\<app> but current → prune the app's cache
 ```
 
-A failure after the swap removes the new version, renames `.old` back and relinks it. A crash
+Each app is its own transaction: when one fails (planning, download, install), the others
+still go ahead, and the command fails at the end.
+
+The renames retry for up to 1.5 s while a file is in use: virus scanners and the search indexer
+briefly open new files, and Windows won't move a folder with an open file. If `.new` can't
+become `current`, `.old` goes back and is relinked, as after any failure before the swap. A
+failure after the swap removes the new version, renames `.old` back and relinks it. A crash
 mid-swap is repaired on the next run (`.old` without `current` is restored). Scripts always see
 `$dir` = `current`, the path the app keeps. A lock file in the root stops two gelato processes
 from working at once.
@@ -47,6 +54,10 @@ same for apps Scoop installed. A shim is removed only if it still points into th
 the app that owned a command is uninstalled, another installed app that provides it takes the
 command over (as in Scoop; `gelato shim alter` switches by hand).
 `--purge` also removes `persist\<app>`. The app's downloads leave the cache too.
+
+An uninstall is all or nothing: before any uninstall step runs, `apps\<app>` is renamed into
+a trash folder and back, so a file in use stops it while everything is intact. Afterwards the
+folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
 
 ## Safety
 
@@ -66,8 +77,8 @@ command over (as in Scoop; `gelato shim alter` switches by hand).
 - **No elevation**, user-scope environment only. `--global` is out of scope for v1.
 - **No silent bucket switch:** an installed app updates from the bucket it came from. A name in
   two buckets warns and takes the first (known buckets first); write `bucket/app` to choose.
-- `unsafe` is denied workspace-wide and allowed only in `gelato::sys` and the shim's two
-  Win32 calls.
+- `unsafe` is denied workspace-wide and allowed only in `gelato::sys` and the shim's three
+  Win32 functions.
 
 ## Speed
 
@@ -76,7 +87,9 @@ command over (as in Scoop; `gelato shim alter` switches by hand).
   from the fetched commit, so no worktree is needed. A bare clone gets its `scripts\` folder
   written out, because manifests read helper files from `$bucketsdir\<bucket>\scripts`.
 - `search` reads every bucket in parallel straight from git objects (~150 ms for main).
-- Downloads run in parallel and are hashed while they stream.
+- Downloads run in parallel and are hashed while they stream. A dropped connection, a timeout
+  or a 5xx/408/429 answer is retried up to three times (0.5 s, 1 s, 2 s apart), resuming with
+  a `Range` request where the server allows it.
 - zip, 7z (also self-extracting `.7z.exe`), tar.* and single compressed files are extracted
   natively. MSI uses `msiexec /a` (built into Windows), Inno Setup uses `innounp`, everything
   else (NSIS, rar, iso, …) uses 7-Zip; these helpers are installed on demand, as Scoop does.
@@ -93,6 +106,11 @@ Scoop's formats, so Scoop and gelato can share a root: `<name>.exe` + `<name>.sh
 programs (a copy of `gelato-shim.exe`, switched to the GUI subsystem for GUI programs so no
 console window flashes), `.cmd` and an extensionless sh script for batch, PowerShell, jar and
 Python targets.
+
+The launcher puts the program in a job object that ends it when the launcher ends, as Scoop's
+shim does: killing a shim (an editor stopping a language server, a CI timeout) doesn't leave
+the program running. Processes the program starts break away from the job, so background
+servers it launches live on.
 
 ## CLI
 
@@ -118,7 +136,8 @@ first when the last update is over 3 hours old, as Scoop does. Gelato updates it
 SHA-256 digest from the release API (no release yet is not an error). The running exe is
 renamed aside (Windows allows that) and replaced; the leftover is removed on the next run.
 `gelato.exe` and `gelato-shim.exe` are replaced together or not at all: both are copied next to
-their targets first, and a failed rename puts the old files back.
+their targets first, and a failed rename puts the old files back. Program shims are copies of
+the launcher, so they are rewritten with the new one (a running shim is renamed aside first).
 
 Pushing a tag `vX.Y.Z` makes CI run its checks on the tagged commit, then build both targets
 with the `dist` profile (fat LTO, one codegen unit, `panic = "abort"`) via

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -237,6 +237,8 @@ pub struct Server {
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     hits: Arc<Mutex<HashMap<String, usize>>>,
     headers: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// How many more responses for a path break off halfway through the body.
+    failures: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl Server {
@@ -247,6 +249,7 @@ impl Server {
             files: Arc::default(),
             hits: Arc::default(),
             headers: Arc::default(),
+            failures: Arc::default(),
         };
         let handler = server.clone();
         std::thread::spawn(move || {
@@ -279,16 +282,36 @@ impl Server {
             None => target.to_owned(),
         };
         *self.hits.lock().unwrap().entry(path.clone()).or_default() += 1;
+        // `Range: bytes=<start>-`, the only form gelato sends.
+        let range_start = headers.iter().find_map(|h| {
+            let (name, value) = h.split_once(':')?;
+            if !name.eq_ignore_ascii_case("range") {
+                return None;
+            }
+            let start = value.trim().strip_prefix("bytes=")?.strip_suffix('-')?;
+            start.parse::<usize>().ok()
+        });
         self.headers.lock().unwrap().insert(path.clone(), headers);
+        let fail = match self.failures.lock().unwrap().get_mut(&path) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        };
         let body = self.files.lock().unwrap().get(&path).cloned();
         let response = match body {
             Some(body) => {
+                let (status, part) = match range_start {
+                    Some(start) if start <= body.len() => ("206 Partial Content", &body[start..]),
+                    _ => ("200 OK", &body[..]),
+                };
                 let mut head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    part.len()
                 )
                 .into_bytes();
-                head.extend(body);
+                head.extend(if fail { &part[..part.len() / 2] } else { part });
                 head
             }
             None => {
@@ -297,7 +320,17 @@ impl Server {
         };
         let _ = stream.write_all(&response);
         let _ = stream.flush();
+        if fail {
+            // The client sees the body end early, as on a dropped connection.
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
         let _ = reader.read(&mut [0; 1]);
+    }
+
+    /// Makes the next `count` responses for `path` break off halfway through the body.
+    pub fn fail_next(&self, path: &str, count: usize) {
+        self.failures.lock().unwrap().insert(path.to_owned(), count);
     }
 
     pub fn put(&self, path: &str, bytes: Vec<u8>) {
