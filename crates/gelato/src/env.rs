@@ -1,8 +1,13 @@
 //! User environment variables (`HKCU\Environment`), as Scoop's `Get-EnvVar`/`Set-EnvVar`/
 //! `Add-Path`/`Remove-Path` handle them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use windows_registry::{CURRENT_USER, Key, Type};
+
+/// Whether [`set`] changed a variable since the last [`announce_changes`].
+static CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// `HKCU\Environment`, or the key named by `GELATO_TEST_ENV_KEY` so tests can install apps
 /// without touching the real user environment.
@@ -39,10 +44,16 @@ pub fn set(name: &str, value: Option<&str>) -> Result<()> {
             }
         }
     }
-    if std::env::var_os("GELATO_TEST_ENV_KEY").is_none() {
+    CHANGED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Tells running programs (Explorer, terminals) about the changes [`set`] made. Called once
+/// when the command ends, not per variable: a broadcast takes about 0.2 s.
+pub fn announce_changes() {
+    if CHANGED.swap(false, Ordering::Relaxed) && std::env::var_os("GELATO_TEST_ENV_KEY").is_none() {
         crate::sys::broadcast_environment_change();
     }
-    Ok(())
 }
 
 /// Puts `dirs` at the front of the user PATH. With `force`, entries already present move to
@@ -97,6 +108,13 @@ fn split_path(path: &str, dirs: &[String]) -> (Vec<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_are_announced_once() {
+        CHANGED.store(true, Ordering::Relaxed);
+        announce_changes();
+        assert!(!CHANGED.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn splits_path_case_insensitively() {

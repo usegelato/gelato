@@ -40,7 +40,9 @@ const _: () = assert!(
 fn main() -> ExitCode {
     let cli = Cli::parse();
     output::set_verbosity(cli.quiet, cli.verbose);
-    match commands::run(cli) {
+    let result = commands::run(cli);
+    env::announce_changes();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             output::error(&err);
