@@ -4,14 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
-  # The release workflow runs these checks on the tagged commit before it builds.
+  # The release workflow runs these checks on the commit it releases, before it builds.
   workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # Named after the calling workflow too, so the release's run of these checks and the push
+  # run for the same commit don't cancel each other.
+  group: ${{ github.workflow }}-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
