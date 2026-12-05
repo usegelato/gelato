@@ -33,7 +33,9 @@ download all + verify hashes → extract into apps\<app>\.new
 
 The renames retry for up to 1.5 s while a file is in use: virus scanners and the
 search indexer briefly open new files, and Windows won't move a folder with an open file.
-A failure after the swap removes the new version, renames `.old` back and relinks it. A crash
+If `.new` can't become `current`, `.old` goes back and is relinked, as after any failure
+before the swap. A failure after the swap removes the new version, renames `.old` back and
+relinks it. A crash
 mid-swap is repaired on the next run (`.old` without `current` is restored). Scripts always see
 `$dir` = `current`, the path the app keeps. A lock file in the root stops two gelato processes
 from working at once.

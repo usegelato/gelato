@@ -385,18 +385,14 @@ fn apply(
         }
     }
 
-    // 3. Swap. A crash between the two renames is repaired by `recover` next time.
-    let backup = app_dir.join(BACKUP);
-    if std::fs::symlink_metadata(&current).is_ok()
-        && let Err(err) = rename_retrying(&current, &backup)
-    {
+    // 3. Swap.
+    if let Err(err) = swap(&app_dir) {
         if let Some(previous) = &task.previous {
             relink(ctx, previous);
         }
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(in_use_error(layout, name, err.into()));
+        return Err(in_use_error(layout, name, err));
     }
-    rename_retrying(&staging, &current).context("can't move the new version into place")?;
 
     // 4. Integrate the new version; on failure put the old one back.
     let integrated = integrate(ctx, task, &file_names, cmd, &activity).and_then(|()| {
@@ -425,6 +421,29 @@ fn apply(
         name,
         options.use_cache.then_some(found.manifest.version.as_str()),
     )?;
+    Ok(())
+}
+
+/// Moves `.new` into place as `current`, the old version (if any) to `.old`. On failure the old
+/// version is back in `current`; a crash between the renames is repaired by `recover`.
+fn swap(app_dir: &Path) -> Result<()> {
+    let current = app_dir.join("current");
+    let backup = app_dir.join(BACKUP);
+    let had_current = std::fs::symlink_metadata(&current).is_ok();
+    if had_current {
+        rename_retrying(&current, &backup)?;
+    }
+    if let Err(err) = rename_retrying(&app_dir.join(STAGING), &current) {
+        if had_current {
+            rename_retrying(&backup, &current).with_context(|| {
+                format!(
+                    "can't put the previous version back from {}",
+                    backup.display()
+                )
+            })?;
+        }
+        return Err(err).context("can't move the new version into place");
+    }
     Ok(())
 }
 
@@ -991,6 +1010,34 @@ mod tests {
         rename_retrying(&from, &dir.path().join("to")).unwrap();
         released.join().unwrap();
         assert!(dir.path().join("to").join("file").is_file());
+    }
+
+    #[test]
+    fn a_new_version_that_cant_move_leaves_the_old_one_in_place() {
+        let (_root, layout) = scratch();
+        let app = layout.app("demo");
+        std::fs::create_dir_all(layout.current("demo")).unwrap();
+        std::fs::write(layout.current("demo").join("demo.exe"), b"old").unwrap();
+        std::fs::create_dir_all(app.join(STAGING)).unwrap();
+        std::fs::write(app.join(STAGING).join("demo.exe"), b"new").unwrap();
+
+        let held = hold(&app.join(STAGING).join("demo.exe"));
+        let err = swap(&app).unwrap_err();
+        drop(held);
+
+        assert!(format!("{err:#}").contains("new version"), "{err:#}");
+        assert_eq!(
+            std::fs::read(layout.current("demo").join("demo.exe")).unwrap(),
+            b"old"
+        );
+        assert_eq!(entries(&app), [STAGING, "current"]);
+
+        swap(&app).unwrap();
+        assert_eq!(
+            std::fs::read(layout.current("demo").join("demo.exe")).unwrap(),
+            b"new"
+        );
+        assert_eq!(entries(&app), [BACKUP, "current"]);
     }
 
     #[test]
