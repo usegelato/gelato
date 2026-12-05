@@ -156,11 +156,15 @@ pub fn app_dirs(layout: &Layout) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// The app's directory name as spelled on disk (the user may type it in another case).
+/// The app's directory name as spelled on disk (the user may type it in another case). Asks
+/// for the one directory's real path instead of listing `apps`, which `Installed::all` would
+/// otherwise do once per app.
 fn dir_name(layout: &Layout, name: &str) -> String {
-    app_dirs(layout)
+    std::fs::canonicalize(layout.app(name))
         .ok()
-        .and_then(|names| names.into_iter().find(|n| n.eq_ignore_ascii_case(name)))
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        // A junctioned app folder resolves to its target's name: keep the typed one then.
+        .filter(|on_disk| on_disk.eq_ignore_ascii_case(name))
         .unwrap_or_else(|| name.to_owned())
 }
 
@@ -176,4 +180,25 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         &mut out, formatter,
     ))?;
     std::fs::write(path, out).with_context(|| format!("can't write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apps_keep_their_spelling_on_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            root: root.path().into(),
+            cache: root.path().into(),
+        };
+        let current = layout.current("MyApp");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join(MANIFEST_FILE), r#"{"version": "1.0"}"#).unwrap();
+
+        assert_eq!(Installed::get(&layout, "myapp").unwrap().name, "MyApp");
+        assert_eq!(Installed::all(&layout).unwrap()[0].name, "MyApp");
+        assert!(Installed::read(&layout, "other").unwrap().is_none());
+    }
 }
