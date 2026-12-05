@@ -1,5 +1,6 @@
-# Pushing a tag `vX.Y.Z` builds both targets with the `dist` profile and publishes a GitHub
-# release; `gelato update` installs it (checking the asset digests GitHub publishes).
+# Pushing a tag `vX.Y.Z` runs the CI checks on the tagged commit, builds both targets with the
+# `dist` profile and publishes a GitHub release; `gelato update` installs it (checking the asset
+# digests GitHub publishes).
 name: Release
 
 on:
@@ -10,7 +11,11 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: ci
     strategy:
       matrix:
         include:

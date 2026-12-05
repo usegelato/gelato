@@ -118,9 +118,9 @@ first when the last update is over 3 hours old, as Scoop does. Gelato updates it
 SHA-256 digest from the release API (no release yet is not an error). The running exe is
 renamed aside (Windows allows that) and replaced; the leftover is removed on the next run.
 
-Pushing a tag `vX.Y.Z` makes CI build both targets with the `dist` profile (fat LTO, one
-codegen unit, `panic = "abort"`) via `just dist <target>` and publish
-`gelato-<target>.zip` (`gelato.exe` + `gelato-shim.exe`).
+Pushing a tag `vX.Y.Z` makes CI run its checks on the tagged commit, then build both targets
+with the `dist` profile (fat LTO, one codegen unit, `panic = "abort"`) via
+`just dist <target>` and publish `gelato-<target>.zip` (`gelato.exe` + `gelato-shim.exe`).
 
 ## Testing
 

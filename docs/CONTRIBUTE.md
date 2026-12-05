@@ -45,10 +45,8 @@ tag:
    git push origin v0.2.0
    ```
 
-The release workflow (`.github/workflows/release.yml`) checks that the tag matches the crate
-version, builds both targets with `just dist`, and publishes a GitHub release with
-`gelato-<target>.zip` for each and notes generated from the commits. `gelato update` and
-`install.ps1` pick it up from there.
-
-The workflow builds whatever the tag points at and doesn't re-run the tests, so only tag a
-commit whose CI is green.
+The release workflow (`.github/workflows/release.yml`) runs the CI checks on the tagged
+commit, checks that the tag matches the crate version, builds both targets with `just dist`,
+and publishes a GitHub release with `gelato-<target>.zip` for each and notes generated from the
+commits. `gelato update` and `install.ps1` pick it up from there. If a check fails, nothing is
+published: fix it, then move the tag (`git tag -f`, `git push -f origin <tag>`).
