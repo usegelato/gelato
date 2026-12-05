@@ -101,9 +101,8 @@ pub fn update(ctx: &Ctx) -> Result<()> {
     for file in FILES {
         ensure!(unpacked.join(file).is_file(), "{wanted} lacks {file}");
     }
-    for file in FILES {
-        replace(&unpacked.join(file), &install_dir.join(file))?;
-    }
+    let pairs = FILES.map(|file| (unpacked.join(file), install_dir.join(file)));
+    replace_all(&pairs)?;
     output::change(&Change::Updated, "gelato", format!("{running} -> {latest}"));
     Ok(())
 }
@@ -114,15 +113,43 @@ fn is_not_found(err: &anyhow::Error) -> bool {
         .is_some_and(|s| s == reqwest::StatusCode::NOT_FOUND)
 }
 
-/// Moves `new` over `target`, renaming a running `target` aside first.
-fn replace(new: &Path, target: &Path) -> Result<()> {
+/// Puts each `(new, target)` file in place, all or none, so gelato and its shim launcher never
+/// end up from different releases. The new files are first copied next to their targets, which
+/// leaves only renames for the swap; a failed swap renames the files already swapped back.
+fn replace_all(pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let remove_staged = || {
+        for (_, target) in pairs {
+            let _ = std::fs::remove_file(staged(target));
+        }
+    };
+    for (new, target) in pairs {
+        if let Err(err) = std::fs::copy(new, staged(target)) {
+            remove_staged();
+            bail!("can't write {}: {err}", target.display());
+        }
+    }
+    for (i, (_, target)) in pairs.iter().enumerate() {
+        if let Err(err) = swap(target) {
+            for (_, done) in pairs[..i].iter().rev() {
+                let _ = std::fs::remove_file(done);
+                let _ = std::fs::rename(leftover(done), done);
+            }
+            remove_staged();
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Renames `target` aside (Windows allows that for a running program) and its staged copy in.
+fn swap(target: &Path) -> Result<()> {
     let aside = leftover(target);
+    let _ = std::fs::remove_file(&aside);
     if target.exists() {
-        let _ = std::fs::remove_file(&aside);
         std::fs::rename(target, &aside)
             .with_context(|| format!("can't move {} aside", target.display()))?;
     }
-    if let Err(err) = std::fs::copy(new, target) {
+    if let Err(err) = std::fs::rename(staged(target), target) {
         let _ = std::fs::rename(&aside, target);
         bail!("can't write {}: {err}", target.display());
     }
@@ -133,13 +160,18 @@ fn leftover(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.old", path.display()))
 }
 
-/// Deletes files a previous self-update renamed aside.
+fn staged(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.new", path.display()))
+}
+
+/// Deletes files a previous self-update renamed aside or left staged.
 pub fn remove_leftovers() {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         for file in FILES {
             let _ = std::fs::remove_file(leftover(&dir.join(file)));
+            let _ = std::fs::remove_file(staged(&dir.join(file)));
         }
     }
 }

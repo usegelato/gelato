@@ -64,6 +64,41 @@ fn gelato_replaces_itself_with_a_newer_release() {
     );
 }
 
+/// The two files are replaced together or not at all: a shim launcher that can't be replaced
+/// (here, opened without sharing delete access) leaves gelato.exe at its old version too.
+#[test]
+fn gelato_and_its_shim_launcher_are_replaced_together() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+
+    let world = World::new();
+    let dir = installed_copy(&world);
+    let exe = dir.join("gelato.exe");
+    let original = std::fs::read(&exe).unwrap();
+    publish(
+        &world,
+        "v99.0.0",
+        zip(&[("gelato.exe", b"new exe"), ("gelato-shim.exe", b"new shim")]),
+        None,
+    );
+
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(dir.join("gelato-shim.exe"))
+        .unwrap();
+    let run = Run::from(world.command(&exe, &["update"]).output().unwrap());
+    drop(held);
+    assert!(run.success, "a failed self-update is a warning: {run}");
+    assert!(run.stderr.contains("gelato-shim.exe"), "{run}");
+    assert!(
+        std::fs::read(&exe).unwrap() == original,
+        "gelato.exe was replaced alone"
+    );
+    assert!(std::fs::read(dir.join("gelato-shim.exe")).unwrap() != b"new shim");
+    assert_eq!(World::names(&dir), ["gelato-shim.exe", "gelato.exe"]);
+}
+
 #[test]
 fn a_bad_release_changes_nothing() {
     let world = World::new();
