@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
 
@@ -36,10 +37,12 @@ impl App<'_> {
     /// Replaces `$dir`, `$persist_dir` and friends, longest names first (like Scoop's `substitute`).
     #[must_use]
     pub fn substitute(&self, text: &str) -> String {
+        static ENV_VAR: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\$env:(\w+)").expect("valid regex"));
         let dir = self.dir.display().to_string();
         let persist = self.persist_dir().display().to_string();
         let root = self.layout.root.display().to_string();
-        let mut out = text
+        let out = text
             .replace("$original_dir", &dir)
             .replace("$persist_dir", &persist)
             .replace("$scoopdir", &root)
@@ -47,13 +50,11 @@ impl App<'_> {
             .replace("$global", "False")
             .replace("$dir", &dir)
             .replace("$app", self.name);
-        let env_var = regex::Regex::new(r"\$env:(\w+)").expect("valid regex");
-        out = env_var
+        ENV_VAR
             .replace_all(&out, |c: &regex::Captures| {
                 std::env::var(&c[1]).unwrap_or_default()
             })
-            .into_owned();
-        out
+            .into_owned()
     }
 
     /// Creates shims, shortcuts, persisted data links, PowerShell module and environment.

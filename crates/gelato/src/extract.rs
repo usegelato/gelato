@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -118,11 +119,13 @@ pub fn method(file_name: &str, innosetup: bool) -> Option<Method> {
 
 /// Scoop's `Test-7zipRequirement`, for what's left after the native formats.
 fn needs_7zip(name: &str) -> bool {
-    regex::Regex::new(
-        r"\.(001|7z|bz(ip)?2?|gz|img|iso|lzma|lzh|nupkg|rar|tar|t[abgpx]z2?|t?zst|xz)(\.[^\d.]+)?$",
-    )
-    .expect("valid regex")
-    .is_match(name)
+    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"\.(001|7z|bz(ip)?2?|gz|img|iso|lzma|lzh|nupkg|rar|tar|t[abgpx]z2?|t?zst|xz)(\.[^\d.]+)?$",
+        )
+        .expect("valid regex")
+    });
+    PATTERN.is_match(name)
 }
 
 impl Method {

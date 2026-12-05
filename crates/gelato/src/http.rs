@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -216,12 +217,14 @@ impl Failure {
 /// The URL to request: without the `#/rename` fragment, `SourceForge` links reshaped to skip
 /// redirects (as Scoop does).
 fn request_url(url: &str) -> String {
+    static SOURCEFORGE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:downloads\.)?sourceforge\.net/projects?/(?<project>[^/]+)/(?:files/)?(?<file>.*?)(?:$|/download|\?)",
+        )
+        .expect("valid regex")
+    });
     let url = url.split('#').next().unwrap_or(url);
-    let sourceforge = regex::Regex::new(
-        r"(?:downloads\.)?sourceforge\.net/projects?/(?<project>[^/]+)/(?:files/)?(?<file>.*?)(?:$|/download|\?)",
-    )
-    .expect("valid regex");
-    match sourceforge.captures(url) {
+    match SOURCEFORGE.captures(url) {
         Some(c) => format!(
             "https://downloads.sourceforge.net/project/{}/{}",
             &c["project"], &c["file"]
