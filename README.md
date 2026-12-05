@@ -22,6 +22,13 @@ irm https://raw.githubusercontent.com/usegelato/gelato/main/install.ps1 | iex
 This installs Gelato into your Scoop folder (`~\scoop`, or `$env:SCOOP` if you've set it),
 puts its `shims` folder on your PATH and adds the main bucket. You don't need admin rights.
 
+Every release zip and exe carries a build provenance attestation. To check that a file was
+built by this repository's release workflow:
+
+```powershell
+gh attestation verify ~\scoop\apps\gelato\current\gelato.exe --repo usegelato/gelato
+```
+
 ## Coming from Scoop
 
 Gelato uses your existing Scoop folder, buckets and config. Apps you installed with Scoop keep

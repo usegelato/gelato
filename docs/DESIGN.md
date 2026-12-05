@@ -121,6 +121,10 @@ renamed aside (Windows allows that) and replaced; the leftover is removed on the
 Pushing a tag `vX.Y.Z` makes CI run its checks on the tagged commit, then build both targets
 with the `dist` profile (fat LTO, one codegen unit, `panic = "abort"`) via
 `just dist <target>` and publish `gelato-<target>.zip` (`gelato.exe` + `gelato-shim.exe`).
+The zips and both exes get a build provenance attestation (`gh attestation verify`). Gelato
+itself checks only the digest: verifying Sigstore bundles would add a large dependency, and
+the attestation's value is that anyone can check a binary independently of GitHub's release
+page.
 
 ## Testing
 

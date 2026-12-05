@@ -24,6 +24,11 @@ jobs:
           - target: aarch64-pc-windows-msvc
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      # Signing the build provenance attestation.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, untagged
@@ -40,6 +45,14 @@ jobs:
             Where-Object name -eq gelato | Select-Object -Expand version
           if ("v$version" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} != v$version" }
       - run: just dist ${{ matrix.target }}
+      # Lets anyone check that a zip or exe was built here from this tag:
+      # `gh attestation verify <file> --repo usegelato/gelato`.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            target/artifacts/gelato-${{ matrix.target }}.zip
+            target/${{ matrix.target }}/dist/gelato.exe
+            target/${{ matrix.target }}/dist/gelato-shim.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gelato-${{ matrix.target }}
