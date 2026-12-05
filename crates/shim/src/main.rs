@@ -160,6 +160,19 @@ mod tests {
         assert!(parse("args = x").is_none());
     }
 
+    /// The program runs normally in its job. (`tests/launch.rs` checks from outside that the job
+    /// ends it with the shim. A shim that launches its program leaves through
+    /// `std::process::exit`, which writes no coverage data, so this runs the function here.)
+    #[test]
+    fn programs_in_the_job_run_normally() {
+        let mut child = Command::new(r"C:\Windows\System32\cmd.exe")
+            .args(["/c", "ping -n 2 127.0.0.1 >nul & exit 7"])
+            .spawn()
+            .unwrap();
+        end_with_shim(&child);
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
     #[test]
     fn splits_off_the_program_name() {
         assert_eq!(arguments("\"C:\\a b\\x.exe\"  --v \"q r\""), "--v \"q r\"");
