@@ -381,6 +381,44 @@ fn server_errors_are_reported() {
 }
 
 #[test]
+fn interrupted_downloads_are_retried_and_resumed() {
+    let world = World::new();
+    let archive = zip(&[("tool.cmd", b"@echo tool\r\n"), ("big.bin", &[7; 4096])]);
+    let (url, hash) = world.serve("/flaky.zip", archive);
+    world.manifest(
+        "local",
+        "flaky",
+        &json!({ "version": "1", "url": url, "hash": hash, "bin": "tool.cmd" }),
+    );
+    world.server.fail_next("/flaky.zip", 2);
+    let run = world.ok(&["install", "flaky"]);
+    assert!(run.stderr.contains("retrying (2/4)"), "{run}");
+    assert_eq!(world.server.hits("/flaky.zip"), 3);
+    let resumed = world.server.headers("/flaky.zip");
+    assert!(
+        resumed
+            .iter()
+            .any(|h| h.to_ascii_lowercase().starts_with("range: bytes=")),
+        "{resumed:?}"
+    );
+    assert_eq!(run_cmd(&world.shims().join("tool.cmd")), "tool");
+
+    // A server that keeps failing is given up on; a 404 isn't retried.
+    world.ok(&["uninstall", "flaky"]);
+    world.server.fail_next("/flaky.zip", 10);
+    let run = world.fails(&["install", "flaky"]);
+    assert!(run.stderr.contains("download of"), "{run}");
+    assert_eq!(world.server.hits("/flaky.zip"), 3 + 4);
+    world.manifest(
+        "local",
+        "gone",
+        &json!({ "version": "1", "url": world.server.url("/gone.zip"), "hash": "0".repeat(64) }),
+    );
+    world.fails(&["install", "gone"]);
+    assert_eq!(world.server.hits("/gone.zip"), 1);
+}
+
+#[test]
 fn shortcuts_carry_arguments_and_icons() {
     let world = World::new();
     app(

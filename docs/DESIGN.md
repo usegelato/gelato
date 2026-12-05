@@ -87,7 +87,9 @@ folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
   from the fetched commit, so no worktree is needed. A bare clone gets its `scripts\` folder
   written out, because manifests read helper files from `$bucketsdir\<bucket>\scripts`.
 - `search` reads every bucket in parallel straight from git objects (~150 ms for main).
-- Downloads run in parallel and are hashed while they stream.
+- Downloads run in parallel and are hashed while they stream. A dropped connection, a timeout
+  or a 5xx/408/429 answer is retried up to three times (0.5 s, 1 s, 2 s apart), resuming with
+  a `Range` request where the server allows it.
 - zip, 7z (also self-extracting `.7z.exe`), tar.* and single compressed files are extracted
   natively. MSI uses `msiexec /a` (built into Windows), Inno Setup uses `innounp`, everything
   else (NSIS, rar, iso, …) uses 7-Zip; these helpers are installed on demand, as Scoop does.

@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
+use reqwest::StatusCode;
 use reqwest::blocking::{Client, RequestBuilder};
+use reqwest::header::RANGE;
 
 use crate::config::Config;
 use crate::hash::Hasher;
@@ -53,6 +55,10 @@ impl Http {
 
     /// Downloads `url` to `dest`, returning the digest of the bytes written.
     /// `progress` is called with the total size (once known) and the bytes so far.
+    ///
+    /// Transient failures (a dropped connection, a timeout, a 5xx answer) are retried, resuming
+    /// where the last attempt stopped if the server supports ranges; the caller's hash check
+    /// covers the whole file either way.
     pub fn download(
         &self,
         url: &str,
@@ -61,33 +67,83 @@ impl Http {
         algorithm: HashAlgorithm,
         mut progress: impl FnMut(Option<u64>, u64),
     ) -> Result<String> {
-        let mut response = self
-            .request(url, cookies)
-            .send()
-            .with_context(|| format!("can't download {url}"))?;
-        if !response.status().is_success() {
-            bail!("can't download {url}: {}", response.status());
-        }
-        let total = response.content_length();
-        let mut file =
+        let file =
             File::create(dest).with_context(|| format!("can't create {}", dest.display()))?;
-        let mut hasher = Hasher::new(algorithm);
+        let mut partial = Partial {
+            file,
+            hasher: Hasher::new(algorithm),
+            algorithm,
+            written: 0,
+        };
+        let mut delay = RETRY_DELAY;
+        for attempt in 1.. {
+            match self.download_attempt(url, cookies, &mut partial, &mut progress) {
+                Ok(()) => break,
+                Err(failure) if failure.transient && attempt < ATTEMPTS => {
+                    crate::output::warn(format!(
+                        "{:#}; retrying ({}/{})",
+                        failure.error,
+                        attempt + 1,
+                        ATTEMPTS
+                    ));
+                    std::thread::sleep(delay);
+                    delay *= 2;
+                }
+                Err(failure) => return Err(failure.error),
+            }
+        }
+        partial.file.sync_all()?;
+        Ok(partial.hasher.finish())
+    }
+
+    /// One request for the rest of `partial`.
+    fn download_attempt(
+        &self,
+        url: &str,
+        cookies: &BTreeMap<String, String>,
+        partial: &mut Partial,
+        progress: &mut dyn FnMut(Option<u64>, u64),
+    ) -> Result<(), Failure> {
+        let mut request = self.request(url, cookies);
+        if partial.written > 0 {
+            request = request.header(RANGE, format!("bytes={}-", partial.written));
+        }
+        let mut response = request
+            .send()
+            .with_context(|| format!("can't download {url}"))
+            .map_err(Failure::transient)?;
+        let status = response.status();
+        if !status.is_success() {
+            let retry = status.is_server_error()
+                || [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS].contains(&status);
+            return Err(Failure {
+                error: anyhow!("can't download {url}: {status}"),
+                transient: retry,
+            });
+        }
+        if partial.written > 0 && status != StatusCode::PARTIAL_CONTENT {
+            // The server ignored the range: start over.
+            partial.restart().map_err(Failure::permanent)?;
+        }
+        let total = response.content_length().map(|len| partial.written + len);
         let mut buf = vec![0; 1 << 16];
-        let mut written = 0;
         loop {
             let n = response
                 .read(&mut buf)
-                .with_context(|| format!("download of {url} failed"))?;
+                .with_context(|| format!("download of {url} failed"))
+                .map_err(Failure::transient)?;
             if n == 0 {
-                break;
+                return Ok(());
             }
-            file.write_all(&buf[..n])?;
-            hasher.update(&buf[..n]);
-            written += n as u64;
-            progress(total, written);
+            partial
+                .file
+                .write_all(&buf[..n])
+                .context("can't write the download")
+                .map_err(Failure::permanent)?;
+            partial.hasher.update(&buf[..n]);
+            partial.written += n as u64;
+            progress(total, partial.written);
         }
-        file.sync_all()?;
-        Ok(hasher.finish())
     }
 
     fn request(&self, url: &str, cookies: &BTreeMap<String, String>) -> RequestBuilder {
@@ -109,6 +165,51 @@ impl Http {
             request = request.header("Cookie", header.join("; "));
         }
         request
+    }
+}
+
+/// Attempts per download, the first included.
+const ATTEMPTS: u32 = 4;
+/// The wait before the first retry; it doubles for each one after.
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// A download in progress: the bytes so far are in the file and the hasher.
+struct Partial {
+    file: File,
+    hasher: Hasher,
+    algorithm: HashAlgorithm,
+    written: u64,
+}
+
+impl Partial {
+    fn restart(&mut self) -> Result<()> {
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.hasher = Hasher::new(self.algorithm);
+        self.written = 0;
+        Ok(())
+    }
+}
+
+/// Why a download attempt failed, and whether trying again may help.
+struct Failure {
+    error: anyhow::Error,
+    transient: bool,
+}
+
+impl Failure {
+    fn transient(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            transient: true,
+        }
+    }
+
+    fn permanent(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            transient: false,
+        }
     }
 }
 
