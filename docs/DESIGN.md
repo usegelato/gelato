@@ -72,8 +72,8 @@ command over (as in Scoop; `gelato shim alter` switches by hand).
 - **No elevation**, user-scope environment only. `--global` is out of scope for v1.
 - **No silent bucket switch:** an installed app updates from the bucket it came from. A name in
   two buckets warns and takes the first (known buckets first); write `bucket/app` to choose.
-- `unsafe` is denied workspace-wide and allowed only in `gelato::sys` and the shim's two
-  Win32 calls.
+- `unsafe` is denied workspace-wide and allowed only in `gelato::sys` and the shim's three
+  Win32 functions.
 
 ## Speed
 
@@ -99,6 +99,11 @@ Scoop's formats, so Scoop and gelato can share a root: `<name>.exe` + `<name>.sh
 programs (a copy of `gelato-shim.exe`, switched to the GUI subsystem for GUI programs so no
 console window flashes), `.cmd` and an extensionless sh script for batch, PowerShell, jar and
 Python targets.
+
+The launcher puts the program in a job object that ends it when the launcher ends, as Scoop's
+shim does: killing a shim (an editor stopping a language server, a CI timeout) doesn't leave
+the program running. Processes the program starts break away from the job, so background
+servers it launches live on.
 
 ## CLI
 

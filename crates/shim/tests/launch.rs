@@ -3,6 +3,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 /// Copies the launcher to `<dir>\<name>.exe` and writes `<name>.shim` (unless `shim` is None).
 fn shim(dir: &Path, name: &str, shim: Option<&str>) -> PathBuf {
@@ -51,6 +52,57 @@ fn passes_the_exit_code_through() {
         let status = Command::new(&exe).arg(code.to_string()).status().unwrap();
         assert_eq!(status.code(), Some(code));
     }
+}
+
+/// Whether process `pid` is running, by `tasklist`.
+fn is_running(pid: &str) -> bool {
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
+/// Killing the shim (as an editor stops a language server) ends the program it runs.
+#[test]
+fn the_program_ends_with_the_shim() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid.txt");
+    let powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let args = format!(
+        "-NoProfile -Command \"$PID | Set-Content -LiteralPath '{}'; Start-Sleep 60\"",
+        pid_file.display()
+    );
+    let exe = shim(
+        dir.path(),
+        "sleeper",
+        Some(&format!("path = \"{powershell}\"\r\nargs = {args}\r\n")),
+    );
+    let mut shim = Command::new(&exe).spawn().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_file)
+            && !pid.trim().is_empty()
+        {
+            break pid.trim().to_owned();
+        }
+        assert!(Instant::now() < deadline, "the program never started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(is_running(&pid));
+
+    shim.kill().unwrap();
+    shim.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_running(&pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let survived = is_running(&pid);
+    if survived {
+        let _ = Command::new("taskkill").args(["/F", "/PID", &pid]).output();
+    }
+    assert!(!survived, "the program outlived its shim");
 }
 
 #[test]

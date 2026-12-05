@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Environment", "Win32_System_Console"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 proptest = "1.12.0"
