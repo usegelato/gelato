@@ -9,6 +9,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -118,11 +120,13 @@ pub fn method(file_name: &str, innosetup: bool) -> Option<Method> {
 
 /// Scoop's `Test-7zipRequirement`, for what's left after the native formats.
 fn needs_7zip(name: &str) -> bool {
-    regex::Regex::new(
-        r"\.(001|7z|bz(ip)?2?|gz|img|iso|lzma|lzh|nupkg|rar|tar|t[abgpx]z2?|t?zst|xz)(\.[^\d.]+)?$",
-    )
-    .expect("valid regex")
-    .is_match(name)
+    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"\.(001|7z|bz(ip)?2?|gz|img|iso|lzma|lzh|nupkg|rar|tar|t[abgpx]z2?|t?zst|xz)(\.[^\d.]+)?$",
+        )
+        .expect("valid regex")
+    });
+    PATTERN.is_match(name)
 }
 
 impl Method {
@@ -231,21 +235,74 @@ pub fn extract(
     Ok(())
 }
 
+/// Unzips on several threads: decompressing is CPU-bound and creating files on Windows is
+/// slow, so one thread leaves most of the machine idle. The calling thread works too and is
+/// the only one reporting progress.
 fn unzip(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive)?))?;
-    let total = zip.len() as u64;
+    let open = || -> Result<_> { Ok(zip::ZipArchive::new(BufReader::new(File::open(archive)?))?) };
+    let entries = last_of_each_name(&mut open()?)?;
+    let total = entries.len() as u64;
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    // Each thread takes the next entry until none are left or one has failed.
+    let work = |report: &dyn Fn(u64)| -> Result<()> {
+        let mut zip = open()?;
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&index) = entries.get(i) else {
+                return Ok(());
+            };
+            if failed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            report(i as u64);
+            if let Err(err) = unzip_entry(&mut zip, index, dest) {
+                failed.store(true, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
+    };
+    let helpers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) - 1;
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (0..helpers)
+            .map(|_| scope.spawn(|| work(&|_| {})))
+            .collect();
+        let mine = work(&|i| progress(i, total));
+        others
+            .into_iter()
+            .map(|t| t.join().expect("unzip thread panicked"))
+            .fold(mine, Result::and)
+    })
+}
+
+/// The entries to extract, in archive order. A name listed twice is taken from its last entry,
+/// as extracting one after the other would leave it, so no two threads write the same file.
+fn last_of_each_name(zip: &mut zip::ZipArchive<impl Read + Seek>) -> Result<Vec<usize>> {
+    let mut last = std::collections::HashMap::new();
     for i in 0..zip.len() {
-        progress(i as u64, total);
-        let mut entry = zip.by_index(i)?;
-        if entry.is_symlink() {
-            continue;
-        }
-        let path = safe_join(dest, &entry.name()?)?;
-        if entry.is_dir() {
-            std::fs::create_dir_all(&path)?;
-        } else {
-            write_file(&path, &mut entry)?;
-        }
+        let name = zip.name_for_index(i).context("zip entry out of range")??;
+        let name = name.to_lowercase();
+        last.insert(name.replace('\\', "/"), i);
+    }
+    let mut entries: Vec<usize> = last.into_values().collect();
+    entries.sort_unstable();
+    Ok(entries)
+}
+
+fn unzip_entry(
+    zip: &mut zip::ZipArchive<impl Read + Seek>,
+    index: usize,
+    dest: &Path,
+) -> Result<()> {
+    let mut entry = zip.by_index(index)?;
+    if entry.is_symlink() {
+        return Ok(());
+    }
+    let path = safe_join(dest, &entry.name()?)?;
+    if entry.is_dir() {
+        std::fs::create_dir_all(&path)?;
+    } else {
+        write_file(&path, &mut entry)?;
     }
     Ok(())
 }
@@ -713,6 +770,33 @@ mod tests {
         ("app-1/bin/app.cmd", b"@echo app"),
         ("app-1/readme.txt", b"hi"),
     ];
+
+    /// Many entries spread over the threads all arrive; of two entries for the same file (names
+    /// differing only in case are one file on Windows), the last one wins, as it would one after
+    /// the other.
+    #[test]
+    fn zips_extract_in_parallel_with_the_last_duplicate_winning() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("app/README.txt", options).unwrap();
+        zip.write_all(b"old").unwrap();
+        for i in 0..300 {
+            zip.start_file(format!("app/lib/{i}.txt"), options).unwrap();
+            zip.write_all(i.to_string().as_bytes()).unwrap();
+        }
+        zip.start_file("app/readme.txt", options).unwrap();
+        zip.write_all(b"new").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+
+        let (_scratch, dest) = extract_bytes("a.zip", &bytes, Some("app")).unwrap();
+        for i in 0..300 {
+            assert_eq!(
+                std::fs::read_to_string(dest.join(format!(r"lib\{i}.txt"))).unwrap(),
+                i.to_string()
+            );
+        }
+        assert_eq!(std::fs::read(dest.join("readme.txt")).unwrap(), b"new");
+    }
 
     #[test]
     fn every_native_format_extracts() {
