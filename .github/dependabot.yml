@@ -8,3 +8,11 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # Crate updates, grouped so each week brings one pull request; CI's `cargo deny` checks them.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      crates:
+        patterns: ["*"]
