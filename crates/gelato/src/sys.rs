@@ -15,7 +15,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{IShellLinkW, IsUserAnAdmin, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
@@ -35,6 +35,18 @@ pub fn broadcast_environment_change() {
             None,
         );
     }
+}
+
+/// Whether gelato runs with administrator rights (elevated), as scripts' `is_admin` sees it.
+/// `GELATO_TEST_ELEVATED` (`0` or `1`) overrides it, so tests behave the same on CI runners,
+/// which are elevated.
+#[must_use]
+pub fn is_elevated() -> bool {
+    if let Ok(value) = std::env::var("GELATO_TEST_ELEVATED") {
+        return value == "1";
+    }
+    // SAFETY: no arguments; it only reads the process token.
+    unsafe { IsUserAnAdmin().as_bool() }
 }
 
 /// Writes a `.lnk` shortcut through the Shell, so Windows (and taskbar pinning) treat it
@@ -121,6 +133,22 @@ mod tests {
     #[test]
     fn broadcasting_an_environment_change_returns() {
         super::broadcast_environment_change();
+    }
+
+    /// The answer depends on how the tests run (CI runners are elevated); it must just answer,
+    /// and agree with what PowerShell's `is_admin` says.
+    #[test]
+    fn tells_whether_it_is_elevated() {
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+            ])
+            .output()
+            .unwrap();
+        let is_admin = String::from_utf8_lossy(&output.stdout).trim() == "True";
+        assert_eq!(super::is_elevated(), is_admin);
     }
 
     #[test]
