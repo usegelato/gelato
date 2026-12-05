@@ -143,8 +143,8 @@ renamed aside (Windows allows that) and replaced; the leftover is removed on the
 their targets first, and a failed rename puts the old files back. Program shims are copies of
 the launcher, so they are rewritten with the new one (a running shim is renamed aside first).
 
-Pushing a tag `vX.Y.Z` makes CI run its checks on the tagged commit, then build both targets
-with the `dist` profile (fat LTO, one codegen unit, `panic = "abort"`) via
+A merge to `main` that raises the crate version makes CI run its checks on the commit, then
+build both targets with the `dist` profile (fat LTO, one codegen unit, `panic = "abort"`) via
 `just dist <target>` and publish `gelato-<target>.zip` (`gelato.exe` + `gelato-shim.exe`).
 The zips and both exes get a build provenance attestation (`gh attestation verify`). Gelato
 itself checks only the digest: verifying Sigstore bundles would add a large dependency, and
