@@ -51,20 +51,18 @@ Make atomic commits: each commit is one self-contained change that builds and pa
 
 ## Releases
 
-CI checks every push to `main` but publishes nothing. A release comes from pushing a version
-tag:
+A merge to `main` that raises `version` in the workspace `Cargo.toml` releases that version.
+Merges that keep it release nothing, so bump it in a pull request whenever what has landed since
+the last release is worth shipping to users (Semantic Versioning, still below 1.0):
 
-1. Bump `version` in the workspace `Cargo.toml` and commit it.
-2. Wait for CI to pass on that commit.
-3. Tag it and push the tag:
+- **Patch** (`0.2.0` -> `0.2.1`): bug fixes only.
+- **Minor** (`0.2.1` -> `0.3.0`): new commands, flags or behaviour, or anything users or their
+  scripts may notice.
 
-   ```powershell
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
+Run `cargo update -w` after the bump so `Cargo.lock` matches, and bump in its own commit.
 
-The release workflow (`.github/workflows/release.yml`) runs the CI checks on the tagged
-commit, checks that the tag matches the crate version, builds both targets with `just dist`,
-and publishes a GitHub release with `gelato-<target>.zip` for each and notes generated from the
+The release workflow (`.github/workflows/release.yml`) sees that `v<version>` has no tag yet,
+runs the CI checks on the commit, builds both targets with `just dist`, and publishes a GitHub
+release with `gelato-<target>.zip` for each, tagging the commit and generating notes from the
 commits. `gelato update` and `install.ps1` pick it up from there. If a check fails, nothing is
-published: fix it, then move the tag (`git tag -f`, `git push -f origin <tag>`).
+published and no tag is made: the next merge to `main` tries the release again.
