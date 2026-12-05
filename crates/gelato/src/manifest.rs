@@ -462,6 +462,40 @@ impl Fields {
         .collect::<Vec<_>>()
         .join("\n")
     }
+
+    /// Whether the install scripts (`pre_install`, the installer's, `post_install`) refuse to
+    /// run without administrator rights. See [`refuses_non_admin`].
+    #[must_use]
+    pub fn install_needs_admin(&self) -> bool {
+        refuses_non_admin(
+            &self.pre_install,
+            self.installer.as_ref(),
+            &self.post_install,
+        )
+    }
+
+    /// Whether the uninstall scripts refuse to run without administrator rights.
+    #[must_use]
+    pub fn uninstall_needs_admin(&self) -> bool {
+        refuses_non_admin(
+            &self.pre_uninstall,
+            self.uninstaller.as_ref(),
+            &self.post_uninstall,
+        )
+    }
+}
+
+/// Whether scripts check that they aren't run as administrator and stop, as the nonportable
+/// bucket's do with `if (!(is_admin)) { error '...'; break }` or `if (-not (is_admin))
+/// { abort '...' }`.
+fn refuses_non_admin(pre: &[String], installer: Option<&Installer>, post: &[String]) -> bool {
+    static NOT_ADMIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(!|-not\s*)\(\s*is_admin\s*\)").expect("valid regex")
+    });
+    pre.iter()
+        .chain(installer.into_iter().flat_map(|i| i.script.iter()))
+        .chain(post)
+        .any(|line| NOT_ADMIN.is_match(line))
 }
 
 /// Scoop allows letters, digits, `.`, `-`, `+` and `_`; anything else could escape a path.
@@ -579,6 +613,27 @@ mod tests {
         assert_eq!(m.fields(Arch::Arm64).bins().unwrap()[0].name, "arm");
         assert_eq!(m.fields(Arch::X64).bins().unwrap()[0].name, "tool");
         assert_eq!(m.supported_arch(Arch::X86), None);
+    }
+
+    #[test]
+    fn finds_scripts_that_refuse_to_run_without_admin_rights() {
+        let fields = |json: &str| manifest(json).fields(Arch::X64);
+        // The forms the nonportable bucket uses.
+        let installer = fields(
+            r#"{"version":"1","installer":{"script":[
+                "if (!(is_admin)) {","    error \"Administrator rights are required\"","    break","}"]}}"#,
+        );
+        assert!(installer.install_needs_admin());
+        assert!(!installer.uninstall_needs_admin());
+        let pre = fields(
+            r#"{"version":"1","pre_install":"if(!(is_admin)) { error 'admin'; break }",
+                "pre_uninstall":"if (-not (is_admin)) { abort 'admin' }"}"#,
+        );
+        assert!(pre.install_needs_admin());
+        assert!(pre.uninstall_needs_admin());
+        // Asking is fine; only refusing a non-admin counts.
+        let asks = fields(r#"{"version":"1","post_install":"if (is_admin) { warn 'global' }"}"#);
+        assert!(!asks.install_needs_admin());
     }
 
     #[test]

@@ -134,6 +134,51 @@ fn an_installer_that_breaks_out_fails_the_install() {
 }
 
 #[test]
+fn apps_that_need_admin_rights_stop_before_downloading() {
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let run = |args: &[&str]| {
+        let mut command = world.command(std::path::Path::new(env!("CARGO_BIN_EXE_gelato")), args);
+        common::Run::from(command.env("GELATO_TEST_ELEVATED", "0").output().unwrap())
+    };
+
+    let installer = json!({ "installer": { "script": [
+        "if (!(is_admin)) {",
+        "    error \"Administrator rights are required to install $app.\"",
+        "    break",
+        "}",
+    ] } });
+    world.manifest("local", "s", &app_with_scripts(&world, "1", &installer));
+    let refused = run(&["install", "s"]);
+    assert!(!refused.success, "{refused}");
+    assert!(
+        refused
+            .stderr
+            .contains("'s' needs administrator rights to install")
+            && refused.stderr.contains("Run as administrator"),
+        "{refused}"
+    );
+    assert!(!world.apps().join("s").exists());
+    let cached = std::fs::read_dir(world.root.join("cache")).map_or(0, Iterator::count);
+    assert_eq!(cached, 0, "nothing was downloaded");
+
+    // Only the uninstall scripts decide for an uninstall.
+    let uninstaller = json!({ "pre_uninstall": "if (-not (is_admin)) { abort 'admin' }" });
+    world.manifest("local", "u", &app_with_scripts(&world, "1", &uninstaller));
+    let first = run(&["install", "u"]);
+    assert!(first.success, "{first}");
+    let refused = run(&["uninstall", "u"]);
+    assert!(!refused.success, "{refused}");
+    assert!(
+        refused
+            .stderr
+            .contains("'u' needs administrator rights to uninstall"),
+        "{refused}"
+    );
+    assert!(world.current("u").exists());
+}
+
+#[test]
 fn installers_and_uninstallers_run() {
     let world = World::new();
     world.set_config("trusted_buckets", json!(["local"]));

@@ -200,15 +200,7 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
     let start = Instant::now();
     let mut ready = Vec::new();
     for task in tasks {
-        let prepared = task.fields().downloads().and_then(|downloads| {
-            let digest = approve_scripts(
-                &task.found,
-                &task.fields(),
-                task.previous.as_ref().map(|p| &p.info),
-            )?;
-            Ok((downloads, digest))
-        });
-        match prepared {
+        match prepare(&task) {
             Ok((downloads, digest)) => ready.push((task, downloads, digest)),
             Err(err) => output::error(&err.context(format!("skipping '{}'", task.found.name))),
         }
@@ -288,6 +280,45 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
     }
     show_suggestions(ctx, &done);
     Ok(done.len())
+}
+
+/// The checks before a task's downloads start: administrator rights, then script approval.
+/// Returns the downloads and the approved scripts' digest.
+fn prepare(task: &Task) -> Result<(Vec<crate::manifest::Download>, Option<String>)> {
+    let fields = task.fields();
+    let downloads = fields.downloads()?;
+    // An update also runs the installed version's uninstall scripts.
+    let previous_needs_admin = task.previous.as_ref().is_some_and(|p| {
+        let arch = p.info.arch().unwrap_or(task.arch);
+        p.manifest.fields(arch).uninstall_needs_admin()
+    });
+    let verb = if task.previous.is_some() {
+        "update"
+    } else {
+        "install"
+    };
+    ensure_elevated_if(
+        fields.install_needs_admin() || previous_needs_admin,
+        &task.found.name,
+        verb,
+    )?;
+    let digest = approve_scripts(
+        &task.found,
+        &fields,
+        task.previous.as_ref().map(|p| &p.info),
+    )?;
+    Ok((downloads, digest))
+}
+
+/// Stops early, before anything is downloaded or changed, when an app's scripts would refuse
+/// to run without administrator rights and gelato doesn't have them.
+fn ensure_elevated_if(needs_admin: bool, name: &str, verb: &str) -> Result<()> {
+    ensure!(
+        !needs_admin || sys::is_elevated(),
+        "'{name}' needs administrator rights to {verb}: run gelato from a terminal opened \
+         with \"Run as administrator\""
+    );
+    Ok(())
 }
 
 /// Asks before running scripts from outside Scoop's known buckets. Returns the digest of the
@@ -589,6 +620,12 @@ fn integrate(
 /// Removes an installed app: hooks, links, files, and with `purge` its persisted data.
 pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool) -> Result<()> {
     let layout = &ctx.layout;
+    let arch = app.info.arch().unwrap_or_else(Arch::system);
+    ensure_elevated_if(
+        app.manifest.fields(arch).uninstall_needs_admin(),
+        &app.name,
+        "uninstall",
+    )?;
     ensure_not_running(layout, &app.name)?;
     // The app's folder leaves in one rename, after the uninstall steps; check first that it
     // can, so a file in use stops the uninstall before anything is undone.
@@ -613,7 +650,6 @@ pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool) -> Result<()> {
             leftover.display()
         ));
     }
-    let arch = app.info.arch().unwrap_or_else(Arch::system);
     let fields = app.manifest.fields(arch);
     hand_over_commands(layout, &fields.bins().unwrap_or_default());
     let cx = script_context(layout, app, arch, "uninstall");
