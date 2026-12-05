@@ -582,11 +582,29 @@ fn integrate(
 pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool) -> Result<()> {
     let layout = &ctx.layout;
     ensure_not_running(layout, &app.name)?;
+    // The app's folder leaves in one rename, after the uninstall steps; check first that it
+    // can, so a file in use stops the uninstall before anything is undone.
+    let app_dir = layout.app(&app.name);
+    let trash = tempfile::Builder::new()
+        .prefix(TRASH)
+        .tempdir_in(layout.apps())?;
+    let trashed = trash.path().join(&app.name);
+    rename_retrying(&app_dir, &trashed)
+        .and_then(|()| rename_retrying(&trashed, &app_dir))
+        .map_err(|err| in_use_error(layout, &app.name, err.into()))?;
+
     let activity = output::activity(format!("{} {}", app.name, app.version()));
     uninstall_hooks_and_unlink(ctx, app, "uninstall", &activity)?;
-    let app_dir = layout.app(&app.name);
     activity.step("removing files");
-    std::fs::remove_dir_all(&app_dir).map_err(|err| in_use_error(layout, &app.name, err.into()))?;
+    rename_retrying(&app_dir, &trashed)
+        .map_err(|err| in_use_error(layout, &app.name, err.into()))?;
+    let leftover = trash.path().to_path_buf();
+    if let Err(err) = trash.close() {
+        output::warn(format!(
+            "couldn't remove all of {}: {err}",
+            leftover.display()
+        ));
+    }
     let arch = app.info.arch().unwrap_or_else(Arch::system);
     let fields = app.manifest.fields(arch);
     hand_over_commands(layout, &fields.bins().unwrap_or_default());
@@ -818,6 +836,9 @@ fn in_use_error(layout: &Layout, name: &str, err: anyhow::Error) -> anyhow::Erro
         );
     err.context(format!("can't replace '{name}'{hint}"))
 }
+
+/// Prefix of the folders in `apps` that uninstalled apps are moved into to be deleted.
+const TRASH: &str = ".gelato-trash-";
 
 /// How long [`rename_retrying`] waits in all before giving up on a file in use.
 const RENAME_PATIENCE: Duration = Duration::from_millis(1500);

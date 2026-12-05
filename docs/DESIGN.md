@@ -55,6 +55,10 @@ the app that owned a command is uninstalled, another installed app that provides
 command over (as in Scoop; `gelato shim alter` switches by hand).
 `--purge` also removes `persist\<app>`. The app's downloads leave the cache too.
 
+An uninstall is all or nothing: before any uninstall step runs, `apps\<app>` is renamed into
+a trash folder and back, so a file in use stops it while everything is intact. Afterwards the
+folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
+
 ## Safety
 
 - **Hashes are mandatory.** A download without one is refused unless `--skip-hash-check` is

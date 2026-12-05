@@ -254,6 +254,42 @@ fn a_file_held_open_blocks_the_update_and_nothing_breaks() {
     assert_eq!(run_cmd(&world.shims().join("run.cmd")), "held 2");
 }
 
+/// An uninstall either removes the app completely or changes nothing: a file held open stops
+/// it before the uninstall steps run.
+#[test]
+fn a_file_held_open_blocks_the_uninstall_and_nothing_breaks() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let marker = world.dir.path().join("uninstalled.txt");
+    let pre_uninstall = format!("Set-Content -LiteralPath '{}' ran", marker.display());
+    app(
+        &world,
+        "held",
+        &[("data.txt", b"1"), ("run.cmd", b"@echo held\r\n")],
+        &json!({ "bin": "run.cmd", "pre_uninstall": pre_uninstall }),
+    );
+    world.ok(&["install", "held"]);
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(world.current("held").join("data.txt"))
+        .unwrap();
+    let run = world.fails(&["uninstall", "held"]);
+    drop(file);
+    assert!(run.stderr.contains("in use"), "{run}");
+    assert!(!marker.exists(), "pre_uninstall ran: {run}");
+    assert_eq!(run_cmd(&world.shims().join("run.cmd")), "held");
+    assert_eq!(World::names(&world.apps()), ["held"]);
+
+    world.ok(&["uninstall", "held"]);
+    assert!(marker.exists());
+    assert!(!world.shims().join("run.cmd").exists());
+    assert_eq!(World::names(&world.apps()), Vec::<String>::new());
+}
+
 #[test]
 fn installing_twice_is_harmless() {
     let world = World::new();

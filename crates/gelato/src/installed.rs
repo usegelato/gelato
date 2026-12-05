@@ -146,6 +146,8 @@ pub fn app_dirs(layout: &Layout) -> Result<Vec<String>> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if entry.file_type()?.is_dir()
             && !["scoop", "gelato"].contains(&name.as_str())
+            // Gelato's working folders, such as the trash of an uninstall.
+            && !name.starts_with('.')
             && validate_name(&name).is_ok()
         {
             names.push(name);
