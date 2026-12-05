@@ -158,8 +158,8 @@ pub fn dependencies(layout: &Layout, manifest: &Manifest, arch: Arch) -> Result<
     let scripts = fields.scripts();
     let mut helpers = BTreeSet::new();
     for download in fields.downloads()? {
-        if let Some(helper) = extract::method(&download.file_name, manifest.innosetup)
-            .and_then(extract::Method::helper)
+        if let Some(helper) =
+            extract::helper(&download.url, &download.file_name, manifest.innosetup)
         {
             helpers.insert(helper.app());
         }

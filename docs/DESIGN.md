@@ -93,6 +93,10 @@ folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
 - zip, 7z (also self-extracting `.7z.exe`), tar.* and single compressed files are extracted
   natively. MSI uses `msiexec /a` (built into Windows), Inno Setup uses `innounp`, everything
   else (NSIS, rar, iso, …) uses 7-Zip; these helpers are installed on demand, as Scoop does.
+  Manifests rename downloads to `#/dl.7z` to make Scoop use 7-Zip whatever they hold (1,145
+  URLs, mostly installers), so a `.7z` is extracted by its content: a zip natively, a 7z or
+  self-extracting 7z natively, anything else with 7-Zip, which such a download brings along
+  unless its URL names a native format.
 
 ## Architecture
 

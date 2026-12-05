@@ -136,6 +136,47 @@ impl Method {
     }
 }
 
+/// The helper app extracting the download from `url`, saved as `file_name`, may need. A
+/// download renamed to `.7z` (`#/dl.7z`) can be anything 7-Zip reads (see [`sniff`]), so it
+/// needs 7-Zip unless the URL's own file name is a format gelato extracts itself.
+#[must_use]
+pub fn helper(url: &str, file_name: &str, innosetup: bool) -> Option<Helper> {
+    match method(file_name, innosetup)? {
+        Method::SevenZip => {
+            let path = url.split(['#', '?']).next().unwrap_or(url);
+            let own_name = path.rsplit('/').next().unwrap_or(path);
+            match method(own_name, innosetup) {
+                Some(native) if native.helper().is_none() => None,
+                _ => Some(Helper::SevenZip),
+            }
+        }
+        other => other.helper(),
+    }
+}
+
+/// The method for what `archive` actually holds. Scoop extracts every `.7z` with 7-Zip, which
+/// goes by the content, and manifests rely on that: they rename zips and installers to
+/// `#/dl.7z`. So a `.7z` that is a zip is unzipped, and one that is neither a 7z archive nor a
+/// self-extracting one goes to 7-Zip.
+fn sniff(archive: &Path, method: Method) -> Result<Method> {
+    if method != Method::SevenZip {
+        return Ok(method);
+    }
+    let mut magic = Vec::new();
+    File::open(archive)?
+        .take(SEVEN_ZIP_SIGNATURE.len() as u64)
+        .read_to_end(&mut magic)?;
+    Ok(if magic.starts_with(b"PK\x03\x04") {
+        Method::Zip
+    } else if magic.starts_with(&SEVEN_ZIP_SIGNATURE)
+        || (magic.starts_with(b"MZ") && open_7z(archive).is_ok())
+    {
+        Method::SevenZip
+    } else {
+        Method::External7z
+    })
+}
+
 /// Extracts `archive` into `dest`, taking only `extract_dir` from it, then deletes `archive`.
 /// `progress` hears (entries done, entries in total) where the format says how many there are.
 pub fn extract(
@@ -146,6 +187,8 @@ pub fn extract(
     extract_dir: Option<&str>,
     progress: &dyn Fn(u64, u64),
 ) -> Result<()> {
+    let method =
+        sniff(archive, method).with_context(|| format!("can't read {}", archive.display()))?;
     let parent = archive
         .parent()
         .context("archive has no parent directory")?;
@@ -614,6 +657,16 @@ mod tests {
         builder.into_inner().unwrap()
     }
 
+    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
     fn gzip(data: &[u8]) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(data).unwrap();
@@ -733,6 +786,47 @@ mod tests {
 
         std::fs::write(&archive, b"MZ no archive here").unwrap();
         assert!(open_7z(&archive).is_err());
+    }
+
+    /// Manifests rename downloads to `#/dl.7z` so Scoop hands them to 7-Zip, whatever they hold
+    /// (VS Code's zip, NSIS installers).
+    #[test]
+    fn renamed_archives_go_by_their_content() {
+        for (what, bytes) in [("zip", zip(&FILES)), ("7z", seven_zip(&FILES))] {
+            let (_scratch, dest) = extract_bytes("dl.7z", &bytes, Some("app-1"))
+                .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+            assert_eq!(
+                std::fs::read(dest.join("readme.txt")).unwrap(),
+                b"hi",
+                "{what}"
+            );
+        }
+        // An installer 7-Zip unpacks; without 7-Zip installed, extraction says it's needed.
+        let err = extract_bytes("dl.7z", b"MZ an NSIS installer", None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("gelato install 7zip"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn renamed_downloads_may_need_7zip() {
+        let seven = Some(Helper::SevenZip);
+        assert_eq!(helper("https://x/setup.exe#/dl.7z", "dl.7z", false), seven);
+        assert_eq!(
+            helper("https://x/win32-archive/stable#/dl.7z", "dl.7z", false),
+            seven
+        );
+        assert_eq!(helper("https://x/a.rar?dl=1#/dl.7z", "dl.7z", false), seven);
+        assert_eq!(helper("https://x/a.zip#/dl.7z", "dl.7z", false), None);
+        assert_eq!(helper("https://x/a.7z?dl=1", "a.7z", false), None);
+        assert_eq!(helper("https://x/a.zip", "a.zip", false), None);
+        assert_eq!(helper("https://x/a.rar", "a.rar", false), seven);
+        assert_eq!(helper("https://x/setup.exe", "setup.exe", false), None);
+        assert_eq!(
+            helper("https://x/setup.exe", "setup.exe", true),
+            Some(Helper::Innounp)
+        );
     }
 
     #[test]
