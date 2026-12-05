@@ -274,6 +274,51 @@ fn shim_exe() -> Result<PathBuf> {
     }
 }
 
+/// Rewrites every program shim (an `.exe` next to a `.shim` file) with the launcher at
+/// `launcher`, so a fixed launcher reaches the shims made before. Each keeps the subsystem its
+/// target needs. A shim that is running is renamed aside first (Windows allows that for a
+/// running program); those leftovers go with the next refresh. Returns how many changed.
+pub fn refresh_shims(layout: &Layout, launcher: &Path) -> Result<usize> {
+    let console =
+        std::fs::read(launcher).with_context(|| format!("can't read {}", launcher.display()))?;
+    let mut gui = console.clone();
+    set_gui_subsystem(&mut gui);
+    let Ok(entries) = std::fs::read_dir(layout.shims()) else {
+        return Ok(0);
+    };
+    let mut refreshed = 0;
+    for entry in entries {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.to_ascii_lowercase().ends_with(".exe.old") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let shim_file = path.with_extension("shim");
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            || !shim_file.is_file()
+        {
+            continue;
+        }
+        let gui_target = shim_target(&shim_file).map_or_else(|| is_gui(&path), |t| is_gui(&t));
+        let wanted = if gui_target { &gui } else { &console };
+        if std::fs::read(&path).is_ok_and(|current| current == *wanted) {
+            continue;
+        }
+        if std::fs::write(&path, wanted).is_err() {
+            let aside = PathBuf::from(format!("{}.old", path.display()));
+            let _ = std::fs::remove_file(&aside);
+            std::fs::rename(&path, &aside)
+                .and_then(|()| std::fs::write(&path, wanted))
+                .with_context(|| format!("can't write {}", path.display()))?;
+        }
+        refreshed += 1;
+    }
+    Ok(refreshed)
+}
+
 /// Creates a shim in Scoop's formats, making sure the shims folder is on PATH.
 pub fn create_shim(layout: &Layout, name: &str, target: &Path, args: Option<&str>) -> Result<()> {
     let shims = layout.shims();

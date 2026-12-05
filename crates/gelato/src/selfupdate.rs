@@ -104,6 +104,13 @@ pub fn update(ctx: &Ctx) -> Result<()> {
     let pairs = FILES.map(|file| (unpacked.join(file), install_dir.join(file)));
     replace_all(&pairs)?;
     output::change(&Change::Updated, "gelato", format!("{running} -> {latest}"));
+    // Shims are copies of the launcher: give them the new one too.
+    match crate::link::refresh_shims(&ctx.layout, &install_dir.join("gelato-shim.exe")) {
+        Ok(count) => output::detail(format!("refreshed {}", output::count(count, "shim"))),
+        Err(err) => output::warn(format!(
+            "couldn't refresh the shims; `gelato reset *` will: {err:#}"
+        )),
+    }
     Ok(())
 }
 

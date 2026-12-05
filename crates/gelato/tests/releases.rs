@@ -64,6 +64,60 @@ fn gelato_replaces_itself_with_a_newer_release() {
     );
 }
 
+/// Shims are copies of the launcher: a self-update rewrites them with the new one, a running
+/// shim included, and leaves other files in the shims folder alone.
+#[test]
+fn shims_get_the_new_launcher() {
+    use std::os::windows::fs::OpenOptionsExt;
+    // A running program's image: readable and renamable, not writable.
+    const FILE_SHARE_READ_DELETE: u32 = 1 | 4;
+
+    let world = World::new();
+    let dir = installed_copy(&world);
+    let shims = world.shims();
+    std::fs::create_dir_all(&shims).unwrap();
+    for name in ["idle", "running"] {
+        std::fs::write(shims.join(format!("{name}.exe")), b"old launcher").unwrap();
+        std::fs::write(
+            shims.join(format!("{name}.shim")),
+            "path = \"C:\\Windows\\System32\\cmd.exe\"\r\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(shims.join("other.exe"), b"not a shim").unwrap();
+    publish(
+        &world,
+        "v99.0.0",
+        zip(&[("gelato.exe", b"new exe"), ("gelato-shim.exe", b"new shim")]),
+        None,
+    );
+
+    let running = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_DELETE)
+        .open(shims.join("running.exe"))
+        .unwrap();
+    let run = Run::from(
+        world
+            .command(&dir.join("gelato.exe"), &["update", "--verbose"])
+            .output()
+            .unwrap(),
+    );
+    drop(running);
+    assert!(run.success, "{run}");
+    assert!(run.stderr.contains("refreshed 2 shims"), "{run}");
+    assert_eq!(std::fs::read(shims.join("idle.exe")).unwrap(), b"new shim");
+    assert_eq!(
+        std::fs::read(shims.join("running.exe")).unwrap(),
+        b"new shim"
+    );
+    assert_eq!(
+        std::fs::read(shims.join("other.exe")).unwrap(),
+        b"not a shim"
+    );
+    assert!(shims.join("running.exe.old").is_file());
+}
+
 /// The two files are replaced together or not at all: a shim launcher that can't be replaced
 /// (here, opened without sharing delete access) leaves gelato.exe at its old version too.
 #[test]

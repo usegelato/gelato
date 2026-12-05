@@ -136,7 +136,8 @@ first when the last update is over 3 hours old, as Scoop does. Gelato updates it
 SHA-256 digest from the release API (no release yet is not an error). The running exe is
 renamed aside (Windows allows that) and replaced; the leftover is removed on the next run.
 `gelato.exe` and `gelato-shim.exe` are replaced together or not at all: both are copied next to
-their targets first, and a failed rename puts the old files back.
+their targets first, and a failed rename puts the old files back. Program shims are copies of
+the launcher, so they are rewritten with the new one (a running shim is renamed aside first).
 
 Pushing a tag `vX.Y.Z` makes CI run its checks on the tagged commit, then build both targets
 with the `dist` profile (fat LTO, one codegen unit, `panic = "abort"`) via
