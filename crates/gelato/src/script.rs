@@ -42,10 +42,7 @@ pub fn run(hook: &str, lines: &[String], cx: &Context<'_>) -> Result<()> {
     let script = work.path().join("script.ps1");
     let manifest = work.path().join("manifest.json");
     // A BOM makes Windows PowerShell read the file as UTF-8.
-    std::fs::write(
-        &script,
-        format!("\u{feff}{PRELUDE}\r\n{}\r\n", lines.join("\r\n")),
-    )?;
+    std::fs::write(&script, format!("\u{feff}{PRELUDE}\r\n{}", wrap(lines)))?;
     std::fs::write(&manifest, cx.manifest_json)?;
 
     let mut command = Command::new(powershell());
@@ -77,6 +74,21 @@ pub fn run(hook: &str, lines: &[String], cx: &Context<'_>) -> Result<()> {
         bail!("{hook} script for '{}' failed ({status})", cx.app);
     }
     Ok(())
+}
+
+/// Wraps a hook's lines so that a `break` (or `continue`) outside any loop fails the hook.
+/// Manifests use `error "..."; break` to abort, e.g. when an installer needs administrator
+/// rights; Scoop then stops the install. In a script run with `-File`, such a `break` would
+/// only end the script, with exit code 0, and the install would seem to succeed. Inside this
+/// one-pass loop the `break` leaves the loop instead, before the line that marks the end.
+/// The lines are not indented, so here-strings in them still close.
+fn wrap(lines: &[String]) -> String {
+    format!(
+        "$__gelato_finished = $false\r\n\
+         do {{\r\n{}\r\n$__gelato_finished = $true\r\n}} while ($false)\r\n\
+         if (-not $__gelato_finished) {{ exit 1 }}\r\n",
+        lines.join("\r\n")
+    )
 }
 
 /// Runs a program (a script, an installer) titled `title`, keeping its output (stdout and
@@ -173,5 +185,20 @@ mod tests {
         let app_dir = layout.app("demo").display().to_string();
         assert_eq!(out.trim(), format!("demo|1.0|64bit|main|a.zip|d|{app_dir}"));
         assert!(run("pre_install", &["throw 'boom'".to_owned()], &cx).is_err());
+
+        // `break` outside a loop aborts, as in Scoop; inside the script's own loop it doesn't.
+        let lines = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(run("installer", &lines(&["error 'nope'", "break"]), &cx).is_err());
+        assert!(run("installer", &lines(&["if ($true) { continue }"]), &cx).is_err());
+        let inner = lines(&[
+            "foreach ($i in 1..3) { if ($i -eq 2) { break } }",
+            "while ($true) { break }",
+        ]);
+        assert!(run("installer", &inner, &cx).is_ok());
+        assert!(run("installer", &lines(&["return", "throw 'unreached'"]), &cx).is_ok());
+        let here = lines(&["$s = @'", "text", "'@", "Set-Content \"$dir\\here.txt\" $s"]);
+        run("installer", &here, &cx).unwrap();
+        let text = std::fs::read_to_string(dir.join("here.txt")).unwrap();
+        assert_eq!(text.trim(), "text");
     }
 }

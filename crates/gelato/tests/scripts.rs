@@ -107,6 +107,33 @@ fn a_failing_script_shows_its_output_and_rolls_back() {
 }
 
 #[test]
+fn an_installer_that_breaks_out_fails_the_install() {
+    // As nonportable manifests do when not run as administrator.
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let script = [
+        "if ($true) {",
+        "    error \"Administrator rights are required to install $app.\"",
+        "    break",
+        "}",
+        "Set-Content \"$dir\\installed.txt\" yes",
+    ];
+    let manifest = app_with_scripts(&world, "1", &json!({ "installer": { "script": script } }));
+    world.manifest("local", "s", &manifest);
+    let run = world.fails(&["install", "s"]);
+    assert!(
+        run.stderr
+            .contains("Administrator rights are required to install s."),
+        "{run}"
+    );
+    assert!(
+        run.stderr.contains("installer script for 's' failed"),
+        "{run}"
+    );
+    assert!(!world.apps().join("s").exists());
+}
+
+#[test]
 fn installers_and_uninstallers_run() {
     let world = World::new();
     world.set_config("trusted_buckets", json!(["local"]));
