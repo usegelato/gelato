@@ -218,11 +218,15 @@ fn a_file_held_open_blocks_the_update_and_nothing_breaks() {
     use std::os::windows::fs::OpenOptionsExt;
 
     let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    // The old version's uninstall steps can't be undone: they mustn't run unless the swap can.
+    let marker = world.dir.path().join("uninstalled.txt");
+    let pre_uninstall = format!("Set-Content -LiteralPath '{}' ran", marker.display());
     app(
         &world,
         "held",
         &[("data.txt", b"1"), ("run.cmd", b"@echo held 1\r\n")],
-        &json!({ "bin": "run.cmd" }),
+        &json!({ "bin": "run.cmd", "pre_uninstall": pre_uninstall }),
     );
     world.ok(&["install", "held"]);
     app(
@@ -241,10 +245,12 @@ fn a_file_held_open_blocks_the_update_and_nothing_breaks() {
     let run = world.fails(&["update", "held"]);
     drop(file);
     assert!(run.stderr.contains("in use"), "{run}");
+    assert!(!marker.exists(), "pre_uninstall ran: {run}");
     assert_eq!(run_cmd(&world.shims().join("run.cmd")), "held 1");
     assert_eq!(World::names(&world.apps().join("held")), ["current"]);
 
     world.ok(&["update", "held"]);
+    assert!(marker.exists());
     assert_eq!(run_cmd(&world.shims().join("run.cmd")), "held 2");
 }
 

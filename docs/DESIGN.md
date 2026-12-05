@@ -25,7 +25,8 @@ which under Scoop is the versioned one), and no old versions pile up. Scoop's `m
 
 ```
 download all + verify hashes → extract into apps\<app>\.new
-→ (update) refuse if a program from the app runs; pre_uninstall, uninstaller, unlink, post_uninstall
+→ (update) refuse if a program from the app runs or current can't move;
+  pre_uninstall, uninstaller, unlink, post_uninstall
 → rename current → .old, .new → current
 → pre_install, installer, persist, shims, shortcuts, psmodule, env, post_install
 → write receipts → delete everything in apps\<app> but current → prune the app's cache

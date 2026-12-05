@@ -378,7 +378,9 @@ fn apply(
         "install"
     };
     if let Some(previous) = &task.previous {
+        // Its uninstaller can't be undone: check first that the swap will be able to move it.
         let result = ensure_not_running(layout, name)
+            .and_then(|()| ensure_movable(&app_dir).map_err(|err| in_use_error(layout, name, err)))
             .and_then(|()| uninstall_hooks_and_unlink(ctx, previous, "update", &activity));
         if let Err(err) = result {
             relink(ctx, previous);
@@ -447,6 +449,16 @@ fn swap(app_dir: &Path) -> Result<()> {
         return Err(err).context("can't move the new version into place");
     }
     Ok(())
+}
+
+/// Checks that `current` can be moved, by renaming it to `.old` and back: a file open in it (an
+/// editor, an Explorer window) prevents that. Should the way back fail, `recover` repairs it.
+fn ensure_movable(app_dir: &Path) -> Result<()> {
+    let current = app_dir.join("current");
+    let backup = app_dir.join(BACKUP);
+    rename_retrying(&current, &backup)?;
+    rename_retrying(&backup, &current)
+        .with_context(|| format!("can't move {} back", current.display()))
 }
 
 /// Undoes a failed integration: removes the new version and puts the previous one back.
