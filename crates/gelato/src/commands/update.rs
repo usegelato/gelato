@@ -24,7 +24,7 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, force: bool, options: Options)
     }
     auto_update(ctx, false)?;
 
-    let mut tasks = Vec::new();
+    let mut planner = install::Planner::new(ctx, options);
     // Apps that can't be updated don't stop the others; they fail the command at the end.
     let mut unplanned = 0;
     for app in super::installed_apps(ctx, apps, all)? {
@@ -50,14 +50,12 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, force: bool, options: Options)
             continue;
         }
         let name = app.name.clone();
-        match install::plan_update(ctx, app, found, options) {
-            Ok(planned) => tasks.extend(planned),
-            Err(err) => {
-                unplanned += 1;
-                output::error(&err.context(format!("can't update '{name}'")));
-            }
+        if let Err(err) = planner.update(app, found) {
+            unplanned += 1;
+            output::error(&err.context(format!("can't update '{name}'")));
         }
     }
+    let tasks = planner.into_tasks();
     if tasks.is_empty() && unplanned == 0 {
         output::info("Everything is up to date");
         return Ok(());

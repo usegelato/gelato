@@ -174,6 +174,32 @@ fn one_failed_update_doesnt_stop_the_others() {
     assert!(run.stdout.contains("good#2.0#"), "{run}");
 }
 
+/// Two updates that newly depend on the same missing app install it once.
+#[test]
+fn updates_share_a_new_dependency() {
+    let world = World::new();
+    let simple = |app: &str, version: &str| {
+        let archive = zip(&[("version.txt", version.as_bytes())]);
+        let (url, hash) = world.serve(&format!("/{app}-{version}.zip"), archive);
+        json!({ "version": version, "url": url, "hash": hash })
+    };
+    for app in ["one", "two"] {
+        world.manifest("local", app, &simple(app, "1.0"));
+    }
+    world.ok(&["install", "one", "two"]);
+
+    world.manifest("local", "shared", &simple("shared", "1.0"));
+    for app in ["one", "two"] {
+        let mut manifest = simple(app, "2.0");
+        manifest["depends"] = json!("shared");
+        world.manifest("local", app, &manifest);
+    }
+    let run = world.ok(&["update", "*"]);
+    assert_eq!(run.stderr.matches("+ shared").count(), 1, "{run}");
+    assert!(run.stderr.contains("Updated 2 apps"), "{run}");
+    assert_eq!(world.server.hits("/shared-1.0.zip"), 1);
+}
+
 #[test]
 fn a_failed_update_rolls_back_to_the_previous_version() {
     let world = World::new();

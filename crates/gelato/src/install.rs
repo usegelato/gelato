@@ -54,12 +54,7 @@ impl Task {
 
 /// Plans installing `queries` and their missing dependencies, dependencies first.
 pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<Vec<Task>> {
-    let mut planner = Planner {
-        ctx,
-        options,
-        tasks: Vec::new(),
-        visiting: Vec::new(),
-    };
+    let mut planner = Planner::new(ctx, options);
     for query in queries {
         let found = lookup::find(ctx, query)?;
         if let Some(installed) = Installed::read(&ctx.layout, &found.name)? {
@@ -76,31 +71,37 @@ pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<V
     Ok(planner.tasks)
 }
 
-/// Plans an update of an installed app (plus any dependencies it now lacks).
-pub fn plan_update(
-    ctx: &Ctx,
-    previous: Installed,
-    found: Found,
-    options: Options,
-) -> Result<Vec<Task>> {
-    let mut planner = Planner {
-        ctx,
-        options,
-        tasks: Vec::new(),
-        visiting: Vec::new(),
-    };
-    planner.add(found, Some(previous))?;
-    Ok(planner.tasks)
-}
-
-struct Planner<'a> {
+/// Orders tasks dependencies first, each app once: apps that share a missing dependency get one
+/// install of it.
+pub struct Planner<'a> {
     ctx: &'a Ctx,
     options: Options,
     tasks: Vec<Task>,
     visiting: Vec<String>,
 }
 
-impl Planner<'_> {
+impl<'a> Planner<'a> {
+    #[must_use]
+    pub fn new(ctx: &'a Ctx, options: Options) -> Self {
+        Self {
+            ctx,
+            options,
+            tasks: Vec::new(),
+            visiting: Vec::new(),
+        }
+    }
+
+    /// Plans an update of an installed app (plus any dependencies it now lacks). On error, the
+    /// dependencies planned before it stay planned.
+    pub fn update(&mut self, previous: Installed, found: Found) -> Result<()> {
+        self.add(found, Some(previous))
+    }
+
+    #[must_use]
+    pub fn into_tasks(self) -> Vec<Task> {
+        self.tasks
+    }
+
     fn add(&mut self, found: Found, previous: Option<Installed>) -> Result<()> {
         let key = found.name.to_ascii_lowercase();
         if self
@@ -126,20 +127,27 @@ impl Planner<'_> {
             .with_context(|| format!("'{}' doesn't support {preferred}", found.name))?;
 
         if !self.options.independent {
+            // Pop even on error: the planner goes on with the next app.
             self.visiting.push(key);
-            for dependency in dependencies(&self.ctx.layout, &found.manifest, arch)? {
-                let dep = lookup::find(self.ctx, &dependency)?;
-                if Installed::read(&self.ctx.layout, &dep.name)?.is_none() {
-                    self.add(dep, None)?;
-                }
-            }
+            let planned = self.add_dependencies(&found.manifest, arch);
             self.visiting.pop();
+            planned?;
         }
         self.tasks.push(Task {
             found,
             arch,
             previous,
         });
+        Ok(())
+    }
+
+    fn add_dependencies(&mut self, manifest: &Manifest, arch: Arch) -> Result<()> {
+        for dependency in dependencies(&self.ctx.layout, manifest, arch)? {
+            let dep = lookup::find(self.ctx, &dependency)?;
+            if Installed::read(&self.ctx.layout, &dep.name)?.is_none() {
+                self.add(dep, None)?;
+            }
+        }
         Ok(())
     }
 }
