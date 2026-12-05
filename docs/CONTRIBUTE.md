@@ -20,6 +20,24 @@ reports every unused function, type and field; `just lint` turns that into an er
 dead code rather than silencing it: a function used only by tests is dead too. Unused
 dependencies fail `just check` through `cargo shear` (`cargo binstall cargo-shear`).
 
+## Code scanning
+
+CodeQL (`.github/workflows/codeql.yml`) scans the Rust code and the workflows. It is the slowest
+part of CI, so it runs only for pushes and pull requests that change `crates/`, `Cargo.toml`,
+`Cargo.lock` or `.github/workflows/`, plus every Monday, when updated queries may find issues
+in unchanged code. It isn't a required check: a docs-only pull request skips it and can still
+merge.
+
+Run it by hand, for example after changing its configuration:
+
+```powershell
+gh workflow run codeql.yml --ref <branch>
+```
+
+Findings appear on the pull request and under Security → Code scanning
+(`gh api repos/usegelato/gelato/code-scanning/alerts`). Fix them, or dismiss them there with a
+reason if they are false positives.
+
 ## Commits
 
 Make atomic commits: each commit is one self-contained change that builds and passes
