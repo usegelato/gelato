@@ -1,8 +1,9 @@
 # Gelato 🍨
 
 Gelato is a package manager for Windows that works with [Scoop](https://scoop.sh)'s buckets
-and commands. If you already use Scoop, you can switch without reinstalling anything:
-`gelato install`, `gelato update *` and the rest do what you're used to, just faster.
+and commands. It stands on its own: you don't need Scoop (or Git) installed to use it. If you
+already use Scoop, you can switch without reinstalling anything: `gelato install`,
+`gelato update *` and the rest do what you're used to, just faster.
 
 It also fixes a few things that bug Scoop users:
 
@@ -20,7 +21,8 @@ irm https://raw.githubusercontent.com/usegelato/gelato/main/install.ps1 | iex
 ```
 
 This installs Gelato into your Scoop folder (`~\scoop`, or `$env:SCOOP` if you've set it),
-puts its `shims` folder on your PATH and adds the main bucket. You don't need admin rights.
+puts its `shims` folder on your PATH and adds the main bucket. Without Scoop, it creates that
+folder and Gelato manages it alone. You don't need admin rights.
 
 Every release zip and exe carries a build provenance attestation. To check that a file was
 built by this repository's release workflow:
