@@ -1,12 +1,12 @@
 //! Fetches app downloads into the cache, in parallel, verifying hashes as bytes stream in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::cache;
 use crate::hash::{file_digest, verify};
@@ -31,7 +31,8 @@ pub struct Options {
 }
 
 /// Makes sure every request is cached and verified; returns each one's cache path, in order.
-/// A failed request doesn't stop the others.
+/// A failed request doesn't stop the others. Requests for the same cache file are fetched
+/// once, so no two threads write the same file.
 pub fn fetch(
     http: &Http,
     cache_dir: &Path,
@@ -39,15 +40,31 @@ pub fn fetch(
     options: Options,
 ) -> Vec<Result<PathBuf>> {
     let start = Instant::now();
-    let results: Vec<OnceLock<Result<Fetched>>> =
-        requests.iter().map(|_| OnceLock::new()).collect();
+    // The first request for each cache file, and which of those each request shares.
+    let mut unique: Vec<&Request> = Vec::new();
+    let mut shares: Vec<usize> = Vec::with_capacity(requests.len());
+    let mut seen: HashMap<PathBuf, usize> = HashMap::new();
+    for request in requests {
+        let path = cache::path(
+            cache_dir,
+            &request.app,
+            &request.version,
+            &request.download.url,
+        );
+        shares.push(*seen.entry(path).or_insert_with(|| {
+            unique.push(request);
+            unique.len() - 1
+        }));
+    }
+
+    let results: Vec<OnceLock<Result<Fetched>>> = unique.iter().map(|_| OnceLock::new()).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..PARALLEL.min(requests.len()) {
+        for _ in 0..PARALLEL.min(unique.len()) {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(request) = requests.get(i) else {
+                    let Some(request) = unique.get(i) else {
                         break;
                     };
                     let _ = results[i].set(fetch_one(http, cache_dir, request, options));
@@ -70,9 +87,12 @@ pub fn fetch(
             start.elapsed(),
         );
     }
-    results
+    shares
         .into_iter()
-        .map(|result| result.map(|fetched| fetched.path))
+        .map(|i| match &results[i] {
+            Ok(fetched) => Ok(fetched.path.clone()),
+            Err(err) => Err(anyhow!("{err:#}")),
+        })
         .collect()
 }
 
