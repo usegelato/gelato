@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -388,7 +388,7 @@ fn apply(
     // 3. Swap. A crash between the two renames is repaired by `recover` next time.
     let backup = app_dir.join(BACKUP);
     if std::fs::symlink_metadata(&current).is_ok()
-        && let Err(err) = std::fs::rename(&current, &backup)
+        && let Err(err) = rename_retrying(&current, &backup)
     {
         if let Some(previous) = &task.previous {
             relink(ctx, previous);
@@ -396,7 +396,7 @@ fn apply(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(in_use_error(layout, name, err.into()));
     }
-    std::fs::rename(&staging, &current).context("can't move the new version into place")?;
+    rename_retrying(&staging, &current).context("can't move the new version into place")?;
 
     // 4. Integrate the new version; on failure put the old one back.
     let integrated = integrate(ctx, task, &file_names, cmd, &activity).and_then(|()| {
@@ -443,7 +443,7 @@ fn roll_back(ctx: &Ctx, task: &Task, err: anyhow::Error) -> anyhow::Error {
     let _ = app.unlink();
     let _ = std::fs::remove_dir_all(&current);
     if let Some(previous) = &task.previous
-        && std::fs::rename(layout.app(name).join(BACKUP), &current).is_ok()
+        && rename_retrying(&layout.app(name).join(BACKUP), &current).is_ok()
     {
         relink(ctx, previous);
         return err.context(format!("rolled back to {name} {}", previous.version()));
@@ -786,13 +786,40 @@ fn in_use_error(layout: &Layout, name: &str, err: anyhow::Error) -> anyhow::Erro
     err.context(format!("can't replace '{name}'{hint}"))
 }
 
+/// How long [`rename_retrying`] waits in all before giving up on a file in use.
+const RENAME_PATIENCE: Duration = Duration::from_millis(1500);
+
+/// Renames, retrying for a moment while something holds a file open. Antivirus scanners and the
+/// search indexer open files right after they are written, and Windows won't move a folder
+/// while a file in it is open; those handles go away within moments, a running app's don't.
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+    const IN_USE: [i32; 2] = [5, 32];
+    let deadline = Instant::now() + RENAME_PATIENCE;
+    let mut delay = Duration::from_millis(25);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(err)
+                if err
+                    .raw_os_error()
+                    .is_some_and(|code| IN_USE.contains(&code))
+                    && Instant::now() + delay < deadline =>
+            {
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Repairs an interrupted transaction: restores `.old` if `current` is missing, drops leftovers.
 fn recover(layout: &Layout, name: &str) -> Result<()> {
     let app_dir = layout.app(name);
     let current = layout.current(name);
     let backup = app_dir.join(BACKUP);
     if backup.exists() && !current.exists() {
-        std::fs::rename(&backup, &current).context("can't restore the previous version")?;
+        rename_retrying(&backup, &current).context("can't restore the previous version")?;
     }
     for leftover in [app_dir.join(STAGING), backup] {
         if leftover.exists() || std::fs::symlink_metadata(&leftover).is_ok() {
@@ -823,7 +850,7 @@ pub fn tidy(layout: &Layout, name: &str) -> Result<()> {
         ensure_not_running(layout, name)?;
         junction::delete(&current)?;
         std::fs::remove_dir(&current)?;
-        if let Err(err) = std::fs::rename(&target, &current) {
+        if let Err(err) = rename_retrying(&target, &current) {
             junction::create(&target, &current)?;
             return Err(in_use_error(layout, name, err.into()));
         }
@@ -932,6 +959,38 @@ mod tests {
         assert!(!junction::exists(&current).unwrap_or(false));
         assert_eq!(std::fs::read(current.join("demo.exe")).unwrap(), b"new");
         assert_eq!(entries(&app), ["current"]);
+    }
+
+    /// Opens `path` the way an antivirus scanner might: sharing nothing, not even delete.
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn renames_wait_for_a_file_to_be_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("file"), b"x").unwrap();
+
+        let held = hold(&from.join("file"));
+        let start = Instant::now();
+        let err = rename_retrying(&from, &dir.path().join("to")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5), "{err}");
+        assert!(start.elapsed() >= RENAME_PATIENCE / 2);
+
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        rename_retrying(&from, &dir.path().join("to")).unwrap();
+        released.join().unwrap();
+        assert!(dir.path().join("to").join("file").is_file());
     }
 
     #[test]
