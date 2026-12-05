@@ -30,15 +30,16 @@ pub struct Options {
     pub check_hash: bool,
 }
 
-/// Makes sure every request is cached and verified; returns the cache paths, in order.
+/// Makes sure every request is cached and verified; returns each one's cache path, in order.
+/// A failed request doesn't stop the others.
 pub fn fetch(
     http: &Http,
     cache_dir: &Path,
     requests: &[Request],
     options: Options,
-) -> Result<Vec<PathBuf>> {
+) -> Vec<Result<PathBuf>> {
     let start = Instant::now();
-    let results: Vec<OnceLock<Result<Option<PathBuf>>>> =
+    let results: Vec<OnceLock<Result<Fetched>>> =
         requests.iter().map(|_| OnceLock::new()).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -55,43 +56,38 @@ pub fn fetch(
         }
     });
 
-    let mut paths = Vec::new();
-    let mut downloaded = 0;
-    let mut errors = Vec::new();
-    for (request, result) in requests.iter().zip(results) {
-        match result.into_inner().expect("every request ran") {
-            Ok(Some(path)) => {
-                downloaded += 1;
-                paths.push(path);
-            }
-            Ok(None) => paths.push(cache::path(
-                cache_dir,
-                &request.app,
-                &request.version,
-                &request.download.url,
-            )),
-            Err(err) => errors.push(format!("{}: {err:#}", request.app)),
-        }
-    }
-    if !errors.is_empty() {
-        bail!("{}", errors.join("\n"));
-    }
+    let results: Vec<Result<Fetched>> = results
+        .into_iter()
+        .map(|result| result.into_inner().expect("every request ran"))
+        .collect();
+    let downloaded = results
+        .iter()
+        .filter(|r| r.as_ref().is_ok_and(|f| f.downloaded))
+        .count();
     if downloaded > 0 {
         output::summary(
             format!("Downloaded {}", output::count(downloaded, "file")),
             start.elapsed(),
         );
     }
-    Ok(paths)
+    results
+        .into_iter()
+        .map(|result| result.map(|fetched| fetched.path))
+        .collect()
 }
 
-/// Returns `Some(path)` if the file was downloaded, `None` if the cached copy was used.
+struct Fetched {
+    path: PathBuf,
+    /// Whether it was downloaded now, rather than found in the cache.
+    downloaded: bool,
+}
+
 fn fetch_one(
     http: &Http,
     cache_dir: &Path,
     request: &Request,
     options: Options,
-) -> Result<Option<PathBuf>> {
+) -> Result<Fetched> {
     let Download {
         url,
         file_name,
@@ -107,14 +103,22 @@ fn fetch_one(
         match hash {
             Some(expected) if options.check_hash => {
                 if file_digest(&path, algorithm)? == expected.hex {
-                    return Ok(None);
+                    return Ok(Fetched {
+                        path,
+                        downloaded: false,
+                    });
                 }
                 output::warn(format!(
                     "cached {file_name} is corrupt; downloading it again"
                 ));
                 std::fs::remove_file(&path)?;
             }
-            _ => return Ok(None),
+            _ => {
+                return Ok(Fetched {
+                    path,
+                    downloaded: false,
+                });
+            }
         }
     }
 
@@ -139,5 +143,8 @@ fn fetch_one(
         return Err(err);
     }
     std::fs::rename(&partial, &path)?;
-    Ok(Some(path))
+    Ok(Fetched {
+        path,
+        downloaded: true,
+    })
 }

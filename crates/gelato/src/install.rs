@@ -182,61 +182,63 @@ pub fn dependencies(layout: &Layout, manifest: &Manifest, arch: Arch) -> Result<
     Ok(deps)
 }
 
-/// Downloads everything, then installs or updates each task in order.
+/// Downloads everything, then installs or updates each task in order. A task that fails (in
+/// review, download or install) doesn't stop the others.
 /// Returns how many tasks succeeded; failures are reported as they happen.
 pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
     if tasks.is_empty() {
         return Ok(0);
     }
     let start = Instant::now();
-    let mut approved = Vec::new();
+    let mut ready = Vec::new();
     for task in tasks {
-        match approve_scripts(
-            &task.found,
-            &task.fields(),
-            task.previous.as_ref().map(|p| &p.info),
-        ) {
-            Ok(digest) => approved.push((task, digest)),
+        let prepared = task.fields().downloads().and_then(|downloads| {
+            let digest = approve_scripts(
+                &task.found,
+                &task.fields(),
+                task.previous.as_ref().map(|p| &p.info),
+            )?;
+            Ok((downloads, digest))
+        });
+        match prepared {
+            Ok((downloads, digest)) => ready.push((task, downloads, digest)),
             Err(err) => output::error(&err.context(format!("skipping '{}'", task.found.name))),
         }
     }
 
-    let requests: Vec<Request> = approved
+    let requests: Vec<Request> = ready
         .iter()
-        .map(|(task, _)| {
-            Ok(task
-                .fields()
-                .downloads()?
-                .into_iter()
-                .map(|download| Request {
-                    app: task.found.name.clone(),
-                    version: task.found.manifest.version.clone(),
-                    download,
-                    cookies: task.found.manifest.cookie.clone(),
-                }))
+        .flat_map(|(task, downloads, _)| {
+            downloads.iter().map(|download| Request {
+                app: task.found.name.clone(),
+                version: task.found.manifest.version.clone(),
+                download: download.clone(),
+                cookies: task.found.manifest.cookie.clone(),
+            })
         })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
         .collect();
     let download_options = download::Options {
         use_cache: options.use_cache,
         check_hash: options.check_hash,
     };
-    let paths = download::fetch(ctx.http()?, &ctx.layout.cache, &requests, download_options)?;
+    let mut fetched =
+        download::fetch(ctx.http()?, &ctx.layout.cache, &requests, download_options).into_iter();
 
-    let mut paths = paths.into_iter();
     let mut done = Vec::new();
-    for (task, approved_scripts) in approved {
-        let count = task.fields().url.len();
-        let files: Vec<PathBuf> = paths.by_ref().take(count).collect();
+    for (task, downloads, approved_scripts) in ready {
+        // Take all of this task's results before looking at them, to stay aligned.
+        let files: Vec<Result<PathBuf>> = fetched.by_ref().take(downloads.len()).collect();
         let name = task.found.name.clone();
         let verb = if task.previous.is_some() {
             "update"
         } else {
             "install"
         };
-        match apply(ctx, &task, &files, options, approved_scripts) {
+        let applied = files
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .and_then(|files| apply(ctx, &task, &files, options, approved_scripts));
+        match applied {
             Ok(()) => done.push(task),
             Err(err) => {
                 // A failed first install leaves an empty folder behind; it holds nothing.
