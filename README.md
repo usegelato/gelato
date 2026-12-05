@@ -88,7 +88,8 @@ just dist      # the release zip, built as CI builds it, in target\artifacts
 PowerShell helpers that manifest scripts use.
 
 Read [docs/CONTRIBUTE.md](docs/CONTRIBUTE.md) before sending changes, and
-[docs/DESIGN.md](docs/DESIGN.md) for how Gelato works inside.
+[docs/DESIGN.md](docs/DESIGN.md) for how Gelato works inside. Report security issues
+privately, as [docs/SECURITY.md](docs/SECURITY.md) describes.
 
 ## License
 
