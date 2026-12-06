@@ -147,9 +147,12 @@ pub enum Command {
     Uninstall {
         #[arg(required = true)]
         apps: Vec<String>,
-        /// Remove persistent data too
+        /// Remove persistent data and leftover user-data folders too
         #[arg(short, long)]
         purge: bool,
+        /// Remove leftover user-data folders without asking (with --purge)
+        #[arg(short, long)]
+        yes: bool,
     },
 
     /// Update apps; without arguments, update gelato and the buckets

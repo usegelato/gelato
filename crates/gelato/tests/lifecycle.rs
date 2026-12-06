@@ -76,6 +76,39 @@ fn install_links_everything_and_uninstall_removes_it_all() {
 }
 
 #[test]
+fn purge_finds_and_removes_leftover_appdata_folders() {
+    let world = World::new();
+    world.manifest("local", "rclone-ui", &demo_app(&world, "1.0"));
+    world.manifest("local", "rclone", &demo_app(&world, "1.0"));
+    world.ok(&["install", "rclone-ui", "rclone"]);
+
+    let roaming = world.appdata().join("com.rclone.ui");
+    let local = world.local_appdata().join("com.rclone.ui");
+    let dot = world.home().join(".rclone-ui");
+    let rclone_local = world.local_appdata().join("rclone");
+    for dir in [&roaming, &local, &dot, &rclone_local] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("data.txt"), b"payload").unwrap();
+    }
+
+    // Non-interactive `--purge` without `--yes` reports leftovers without deleting them.
+    let run = world.ok(&["uninstall", "rclone-ui", "--purge"]);
+    assert!(run.stderr.contains("com.rclone.ui"), "{run}");
+    assert!(run.stderr.contains("--purge --yes"), "{run}");
+    assert!(roaming.is_dir());
+    assert!(local.is_dir());
+    assert!(dot.is_dir());
+
+    // `--purge --yes` removes the leftovers while leaving `rclone`'s AppData alone.
+    world.ok(&["install", "rclone-ui"]);
+    world.ok(&["uninstall", "rclone-ui", "--purge", "--yes"]);
+    assert!(!roaming.exists(), "roaming leftover removed");
+    assert!(!local.exists(), "local leftover removed");
+    assert!(!dot.exists(), "home dotdir leftover removed");
+    assert!(rclone_local.is_dir(), "other installed app's data stays");
+}
+
+#[test]
 fn update_replaces_in_place_and_keeps_persisted_data() {
     let world = World::new();
     world.manifest("local", "demo", &demo_app(&world, "1.0"));

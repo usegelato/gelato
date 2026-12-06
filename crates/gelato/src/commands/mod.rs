@@ -54,7 +54,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Shim(command) => shim::run(&ctx, command),
         Command::Status { local } => status::run(&ctx, local),
         Command::Unhold { apps } => query::hold(&ctx, &apps, false),
-        Command::Uninstall { apps, purge } => install::uninstall(&ctx, &apps, purge),
+        Command::Uninstall { apps, purge, yes } => install::uninstall(&ctx, &apps, purge, yes),
         Command::Update {
             apps,
             all,

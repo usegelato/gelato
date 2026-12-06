@@ -14,6 +14,7 @@ mod http;
 mod install;
 mod installed;
 mod layout;
+mod leftovers;
 mod link;
 mod lookup;
 mod manifest;
