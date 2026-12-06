@@ -34,14 +34,14 @@ pub fn install(ctx: &Ctx, apps: &[String], independent: bool, fetch: &FetchArgs)
     Ok(())
 }
 
-pub fn uninstall(ctx: &Ctx, apps: &[String], purge: bool) -> Result<()> {
+pub fn uninstall(ctx: &Ctx, apps: &[String], purge: bool, yes: bool) -> Result<()> {
     let _lock = ctx.layout.lock()?;
     let start = Instant::now();
     let mut removed = Vec::new();
     let mut failed = 0;
     for name in apps {
         let result = Installed::get(&ctx.layout, name).and_then(|app| {
-            install::uninstall(ctx, &app, purge)?;
+            install::uninstall(ctx, &app, purge, yes)?;
             Ok(app)
         });
         match result {

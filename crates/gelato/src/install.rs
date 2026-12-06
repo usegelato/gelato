@@ -626,8 +626,9 @@ fn integrate(
     Ok(())
 }
 
-/// Removes an installed app: hooks, links, files, and with `purge` its persisted data.
-pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool) -> Result<()> {
+/// Removes an installed app: hooks, links, files, and with `purge` its persisted data and
+/// leftover user-data folders (with confirmation unless `yes` is set).
+pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool, yes: bool) -> Result<()> {
     let layout = &ctx.layout;
     let arch = app.info.arch().unwrap_or_else(Arch::system);
     ensure_elevated_if(
@@ -669,8 +670,50 @@ pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool) -> Result<()> {
             std::fs::remove_dir_all(&persist)
                 .with_context(|| format!("can't remove {}", persist.display()))?;
         }
+        purge_leftovers(layout, app, arch, yes)?;
     }
     cache::prune(&layout.cache, &app.name, None)?;
+    Ok(())
+}
+
+/// Scans standard user-data folders for leftovers belonging to `app` and removes them after
+/// confirmation (or immediately when `yes` is set). Non-interactive runs without `yes` only
+/// report what was found so nothing is deleted unexpectedly.
+fn purge_leftovers(layout: &Layout, app: &Installed, arch: Arch, yes: bool) -> Result<()> {
+    let still_installed = crate::installed::app_dirs(layout).unwrap_or_default();
+    let found = crate::leftovers::find(app, arch, &still_installed);
+    if found.is_empty() {
+        return Ok(());
+    }
+    output::info(format!("Found leftover data for '{}':", app.name));
+    for item in &found {
+        output::info(format!(
+            "  {} ({})",
+            item.path.display(),
+            cache::human_size(item.size)
+        ));
+    }
+    let remove = if yes {
+        true
+    } else if std::io::stdin().is_terminal() {
+        output::confirm("Remove these?")?
+    } else {
+        output::info("Run with --purge --yes to remove them non-interactively");
+        false
+    };
+    if !remove {
+        return Ok(());
+    }
+    for item in &found {
+        let result = if item.path.is_dir() {
+            std::fs::remove_dir_all(&item.path)
+        } else {
+            std::fs::remove_file(&item.path)
+        };
+        if let Err(err) = result {
+            output::warn(format!("couldn't remove {}: {err}", item.path.display()));
+        }
+    }
     Ok(())
 }
 

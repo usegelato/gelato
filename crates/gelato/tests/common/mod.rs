@@ -87,6 +87,8 @@ impl World {
             .env("SCOOP_CACHE", self.root.join("cache"))
             .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
             .env("APPDATA", self.dir.path().join("appdata"))
+            .env("LOCALAPPDATA", self.dir.path().join("localappdata"))
+            .env("USERPROFILE", self.dir.path().join("home"))
             .env("GELATO_TEST_ENV_KEY", &self.env_key)
             .env("NO_COLOR", "1")
             .env_remove("SCOOP_GH_TOKEN")
@@ -149,6 +151,18 @@ impl World {
 
     pub fn shims(&self) -> PathBuf {
         self.root.join("shims")
+    }
+
+    pub fn appdata(&self) -> PathBuf {
+        self.dir.path().join("appdata")
+    }
+
+    pub fn local_appdata(&self) -> PathBuf {
+        self.dir.path().join("localappdata")
+    }
+
+    pub fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
     }
 
     pub fn start_menu(&self) -> PathBuf {

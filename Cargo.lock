@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "gelato"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anstream",
  "anyhow",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "gelato-shim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proptest",
  "tempfile",
