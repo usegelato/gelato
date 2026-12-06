@@ -193,6 +193,17 @@ pub fn extract(
 ) -> Result<()> {
     let method =
         sniff(archive, method).with_context(|| format!("can't read {}", archive.display()))?;
+    let mut extract_dir = extract_dir.filter(|d| !d.is_empty());
+
+    // Zip can filter `extract_dir` on the fly and write straight into `dest`, skipping both
+    // unwanted entries and the `.gelato-extract` staging + merge dance.
+    if method == Method::Zip {
+        unzip(archive, dest, extract_dir, progress)
+            .with_context(|| format!("can't extract {}", archive.display()))?;
+        std::fs::remove_file(archive)?;
+        return Ok(());
+    }
+
     let parent = archive
         .parent()
         .context("archive has no parent directory")?;
@@ -201,10 +212,9 @@ pub fn extract(
         std::fs::remove_dir_all(&temp)?;
     }
     std::fs::create_dir_all(&temp)?;
-    let mut extract_dir = extract_dir.filter(|d| !d.is_empty());
 
     let root = match method {
-        Method::Zip => unzip(archive, &temp, progress).map(|()| temp.clone()),
+        Method::Zip => unreachable!("handled above"),
         Method::SevenZip => un7z(archive, &temp, progress).map(|()| temp.clone()),
         Method::Tar(compression) => {
             untar(decompressor(archive, compression)?, &temp).map(|()| temp.clone())
@@ -235,34 +245,72 @@ pub fn extract(
     Ok(())
 }
 
+const IO_BUF_SIZE: usize = 64 * 1024;
+
 /// Unzips on several threads: decompressing is CPU-bound and creating files on Windows is
 /// slow, so one thread leaves most of the machine idle. The calling thread works too and is
 /// the only one reporting progress.
-fn unzip(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
-    let open = || -> Result<_> { Ok(zip::ZipArchive::new(BufReader::new(File::open(archive)?))?) };
-    let entries = last_of_each_name(&mut open()?)?;
-    let total = entries.len() as u64;
+fn unzip(
+    archive: &Path,
+    dest: &Path,
+    extract_dir: Option<&str>,
+    progress: &dyn Fn(u64, u64),
+) -> Result<()> {
+    let open = || -> Result<_> {
+        Ok(zip::ZipArchive::new(BufReader::with_capacity(
+            IO_BUF_SIZE,
+            File::open(archive)?,
+        ))?)
+    };
+    let entries = zip_entries(&mut open()?, dest, extract_dir)?;
+    std::fs::create_dir_all(dest)?;
+    // Pre-create every unique target directory once so workers don't repeat `create_dir_all`
+    // (multiple stat syscalls on Windows) for every extracted file.
+    let mut created_dirs = std::collections::HashSet::new();
+    for entry in &entries {
+        let dir = if entry.is_dir {
+            Some(entry.path.as_path())
+        } else {
+            entry.path.parent()
+        };
+        if let Some(dir) = dir
+            && dir != dest
+            && created_dirs.insert(dir.to_path_buf())
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+
+    let files: Vec<&ZipTarget> = entries.iter().filter(|e| !e.is_dir).collect();
+    let total = files.len() as u64;
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     // Each thread takes the next entry until none are left or one has failed.
     let work = |report: &dyn Fn(u64)| -> Result<()> {
         let mut zip = open()?;
+        let mut buf = vec![0u8; IO_BUF_SIZE];
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(&index) = entries.get(i) else {
+            let Some(target) = files.get(i) else {
                 return Ok(());
             };
             if failed.load(Ordering::Relaxed) {
                 return Ok(());
             }
             report(i as u64);
-            if let Err(err) = unzip_entry(&mut zip, index, dest) {
+            if let Err(err) = unzip_file(&mut zip, target, &mut buf) {
                 failed.store(true, Ordering::Relaxed);
                 return Err(err);
             }
         }
     };
-    let helpers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) - 1;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().min(8))
+        .min(files.len().max(1));
+    let helpers = workers - 1;
+    if helpers == 0 {
+        return work(&|i| progress(i, total));
+    }
     std::thread::scope(|scope| {
         let others: Vec<_> = (0..helpers)
             .map(|_| scope.spawn(|| work(&|_| {})))
@@ -275,36 +323,105 @@ fn unzip(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()>
     })
 }
 
-/// The entries to extract, in archive order. A name listed twice is taken from its last entry,
-/// as extracting one after the other would leave it, so no two threads write the same file.
-fn last_of_each_name(zip: &mut zip::ZipArchive<impl Read + Seek>) -> Result<Vec<usize>> {
-    let mut last = std::collections::HashMap::new();
+struct ZipTarget {
+    index: usize,
+    path: PathBuf,
+    is_dir: bool,
+}
+
+/// The entries to extract, in archive order, filtered by `extract_dir` if given. A name listed
+/// twice is taken from its last entry, as extracting one after the other would leave it, so no
+/// two threads write the same file.
+fn zip_entries(
+    zip: &mut zip::ZipArchive<impl Read + Seek>,
+    dest: &Path,
+    extract_dir: Option<&str>,
+) -> Result<Vec<ZipTarget>> {
+    let prefix: Option<Vec<String>> = match extract_dir {
+        Some(dir) => {
+            safe_join(dest, dir)?;
+            Some(
+                dir.split(['/', '\\'])
+                    .filter(|p| !p.is_empty() && *p != ".")
+                    .map(str::to_lowercase)
+                    .collect(),
+            )
+        }
+        None => None,
+    };
+
+    let mut matched_prefix = prefix.is_none();
+    let mut last: std::collections::HashMap<String, ZipTarget> = std::collections::HashMap::new();
     for i in 0..zip.len() {
-        let name = zip.name_for_index(i).context("zip entry out of range")??;
-        let name = name.to_lowercase();
-        last.insert(name.replace('\\', "/"), i);
+        let raw_name = zip.name_for_index(i).context("zip entry out of range")??;
+        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let rel = if let Some(prefix) = &prefix {
+            let parts: Vec<&str> = raw_name
+                .split(['/', '\\'])
+                .filter(|p| !p.is_empty() && *p != ".")
+                .collect();
+            if parts.len() < prefix.len()
+                || !parts[..prefix.len()]
+                    .iter()
+                    .zip(prefix)
+                    .all(|(a, b)| a.to_lowercase() == *b)
+            {
+                continue;
+            }
+            matched_prefix = true;
+            if parts.len() == prefix.len() {
+                continue;
+            }
+            parts[prefix.len()..].join("/")
+        } else {
+            raw_name.into_owned()
+        };
+        let path = safe_join(dest, &rel)?;
+        let key = rel.replace('\\', "/").to_lowercase();
+        last.insert(
+            key,
+            ZipTarget {
+                index: i,
+                path,
+                is_dir,
+            },
+        );
     }
-    let mut entries: Vec<usize> = last.into_values().collect();
-    entries.sort_unstable();
+    if let Some(dir) = extract_dir {
+        ensure!(matched_prefix, "'{dir}' (extract_dir) isn't in the archive");
+    }
+    let mut entries: Vec<ZipTarget> = last.into_values().collect();
+    entries.sort_unstable_by_key(|e| e.index);
     Ok(entries)
 }
 
-fn unzip_entry(
+fn unzip_file(
     zip: &mut zip::ZipArchive<impl Read + Seek>,
-    index: usize,
-    dest: &Path,
+    target: &ZipTarget,
+    buf: &mut [u8],
 ) -> Result<()> {
-    let mut entry = zip.by_index(index)?;
-    if entry.is_symlink() {
+    let mut entry = zip.by_index(target.index)?;
+    if entry.is_symlink() || entry.is_dir() {
         return Ok(());
     }
-    let path = safe_join(dest, &entry.name()?)?;
-    if entry.is_dir() {
-        std::fs::create_dir_all(&path)?;
-    } else {
-        write_file(&path, &mut entry)?;
-    }
+    let mut file = File::create(&target.path)
+        .with_context(|| format!("can't create {}", target.path.display()))?;
+    copy_buffered(&mut entry, &mut file, buf)?;
     Ok(())
+}
+
+fn copy_buffered(
+    reader: &mut (impl Read + ?Sized),
+    writer: &mut impl std::io::Write,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buf[..n])?;
+    }
 }
 
 fn un7z(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
@@ -312,14 +429,25 @@ fn un7z(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> 
     let total = reader.archive().files.len() as u64;
     let mut done = 0;
     let mut failure = None;
+    let mut created_dirs = std::collections::HashSet::new();
+    let mut buf = vec![0u8; IO_BUF_SIZE];
     reader.for_each_entries(|entry, data| {
         progress(done, total);
         done += 1;
         let result = safe_join(dest, entry.name()).and_then(|path| {
             if entry.is_directory() {
-                std::fs::create_dir_all(&path)?;
+                if created_dirs.insert(path.clone()) {
+                    std::fs::create_dir_all(&path)?;
+                }
             } else {
-                write_file(&path, data)?;
+                if let Some(parent) = path.parent()
+                    && created_dirs.insert(parent.to_path_buf())
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut file = File::create(&path)
+                    .with_context(|| format!("can't create {}", path.display()))?;
+                copy_buffered(data, &mut file, &mut buf)?;
             }
             Ok(())
         });
@@ -345,11 +473,13 @@ type SevenZipReader = sevenz_rust2::ArchiveReader<Offset<BufReader<File>>>;
 /// `PortableGit-*.7z.exe`). The stub's code contains the signature too, so each candidate
 /// offset is tried until one parses as an archive.
 fn open_7z(archive: &Path) -> Result<SevenZipReader> {
-    let mut head = Vec::new();
-    File::open(archive)?
-        .take(MAX_SFX_STUB)
-        .read_to_end(&mut head)?;
-    let candidates: Vec<u64> = if head.starts_with(b"MZ") {
+    let mut file = File::open(archive)?;
+    let mut magic = [0u8; 2];
+    let is_sfx = file.read_exact(&mut magic).is_ok() && &magic == b"MZ";
+    let candidates: Vec<u64> = if is_sfx {
+        let mut head = Vec::with_capacity(256 * 1024);
+        head.extend_from_slice(&magic);
+        file.take(MAX_SFX_STUB - 2).read_to_end(&mut head)?;
         head.windows(SEVEN_ZIP_SIGNATURE.len())
             .enumerate()
             .filter(|(_, w)| *w == SEVEN_ZIP_SIGNATURE)
@@ -360,7 +490,10 @@ fn open_7z(archive: &Path) -> Result<SevenZipReader> {
     };
     let mut last_error = None;
     for start in candidates {
-        let source = Offset::new(BufReader::new(File::open(archive)?), start)?;
+        let source = Offset::new(
+            BufReader::with_capacity(IO_BUF_SIZE, File::open(archive)?),
+            start,
+        )?;
         match sevenz_rust2::ArchiveReader::new(source, sevenz_rust2::Password::empty()) {
             Ok(reader) => return Ok(reader),
             Err(err) => last_error = Some(err),
@@ -430,7 +563,7 @@ fn untar(reader: Box<dyn Read>, dest: &Path) -> Result<()> {
 }
 
 fn decompressor(archive: &Path, compression: Compression) -> Result<Box<dyn Read>> {
-    let file = BufReader::new(File::open(archive)?);
+    let file = BufReader::with_capacity(IO_BUF_SIZE, File::open(archive)?);
     Ok(match compression {
         Compression::None => Box::new(file),
         Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
@@ -528,16 +661,6 @@ fn tail(log: &str) -> String {
     } else {
         format!(":\n{}", lines[start..].join("\n"))
     }
-}
-
-fn write_file(path: &Path, data: &mut dyn Read) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut file =
-        File::create(path).with_context(|| format!("can't create {}", path.display()))?;
-    std::io::copy(data, &mut file)?;
-    Ok(())
 }
 
 /// Joins an archive entry name to `base`, refusing anything that could land outside it.

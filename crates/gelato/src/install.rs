@@ -221,34 +221,43 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
         use_cache: options.use_cache,
         check_hash: options.check_hash,
     };
-    let mut fetched =
-        download::fetch(ctx.http()?, &ctx.layout.cache, &requests, download_options).into_iter();
-
-    let mut done = Vec::new();
-    for (task, downloads, approved_scripts) in ready {
-        // Take all of this task's results before looking at them, to stay aligned.
-        let files: Vec<Result<PathBuf>> = fetched.by_ref().take(downloads.len()).collect();
-        let name = task.found.name.clone();
-        let verb = if task.previous.is_some() {
-            "update"
-        } else {
-            "install"
-        };
-        let applied = files
-            .into_iter()
-            .collect::<Result<Vec<_>>>()
-            .and_then(|files| apply(ctx, &task, &files, options, approved_scripts));
-        match applied {
-            Ok(()) => done.push(task),
-            Err(err) => {
-                // A failed first install leaves an empty folder behind; it holds nothing.
-                if task.previous.is_none() {
-                    let _ = std::fs::remove_dir(ctx.layout.app(&name));
+    let done = download::fetch_with(
+        ctx.http()?,
+        &ctx.layout.cache,
+        &requests,
+        download_options,
+        |stream| {
+            let mut done = Vec::new();
+            let mut offset = 0;
+            for (task, downloads, approved_scripts) in ready {
+                let count = downloads.len();
+                let files: Vec<Result<PathBuf>> =
+                    (offset..offset + count).map(|i| stream.wait(i)).collect();
+                offset += count;
+                let name = task.found.name.clone();
+                let verb = if task.previous.is_some() {
+                    "update"
+                } else {
+                    "install"
+                };
+                let applied = files
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()
+                    .and_then(|files| apply(ctx, &task, &files, options, approved_scripts));
+                match applied {
+                    Ok(()) => done.push(task),
+                    Err(err) => {
+                        // A failed first install leaves an empty folder behind; it holds nothing.
+                        if task.previous.is_none() {
+                            let _ = std::fs::remove_dir(ctx.layout.app(&name));
+                        }
+                        output::error(&err.context(format!("failed to {verb} '{name}'")));
+                    }
                 }
-                output::error(&err.context(format!("failed to {verb} '{name}'")));
             }
-        }
-    }
+            done
+        },
+    );
 
     let (updated, installed): (Vec<&Task>, Vec<&Task>) =
         done.iter().partition(|t| t.previous.is_some());
@@ -668,15 +677,20 @@ pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool) -> Result<()> {
 /// Points the commands an uninstalled app provided at another installed app that provides
 /// them too, as Scoop does. A failure only costs the shim, so it is a warning.
 fn hand_over_commands(layout: &Layout, bins: &[crate::manifest::Bin]) {
+    let mut installed: Option<Vec<Installed>> = None;
     for bin in bins {
         let name = bin.name.to_lowercase();
         if link::shim_exists(layout, &name) {
             continue;
         }
-        let Ok(providers) = link::providers(layout, &name) else {
-            continue;
+        let apps = match &installed {
+            Some(apps) => apps,
+            None => match Installed::all(layout) {
+                Ok(apps) => installed.insert(apps),
+                Err(_) => return,
+            },
         };
-        if let Some(next) = providers.first() {
+        if let Some(next) = link::first_provider(apps, &name) {
             match link::shim_provider(layout, next, &name) {
                 Ok(target) => output::info(format!("'{name}' now runs {}'s {target}", next.name)),
                 Err(err) => output::warn(format!("can't point '{name}' at {}: {err:#}", next.name)),
@@ -995,10 +1009,13 @@ fn show_notes(ctx: &Ctx, task: &Task) {
 }
 
 fn show_suggestions(ctx: &Ctx, done: &[Task]) {
-    let installed: Vec<String> = Installed::all(&ctx.layout)
+    if done.iter().all(|t| t.found.manifest.suggest.is_empty()) {
+        return;
+    }
+    let installed: std::collections::HashSet<String> = crate::installed::app_dirs(&ctx.layout)
         .unwrap_or_default()
         .into_iter()
-        .map(|a| a.name.to_ascii_lowercase())
+        .map(|name| name.to_ascii_lowercase())
         .collect();
     for task in done {
         for (feature, apps) in &task.found.manifest.suggest {

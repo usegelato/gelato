@@ -18,13 +18,18 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, with_cache: bool) -> Result<()
     let mut failed = 0;
     let mut freed = 0;
     let installed = super::installed_apps(ctx, apps, all)?;
+    let cached = if with_cache {
+        cache::list(&ctx.layout.cache)?
+    } else {
+        Vec::new()
+    };
     for app in &installed {
         if let Err(err) = install::tidy(&ctx.layout, &app.name) {
             failed += 1;
             output::error(&err.context(format!("couldn't clean up '{}'", app.name)));
         }
         if with_cache {
-            freed += cache::prune(&ctx.layout.cache, &app.name, Some(app.version()))?;
+            freed += cache::prune_from(&cached, &app.name, Some(app.version()))?;
         }
     }
     output::summary(

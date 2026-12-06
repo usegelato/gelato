@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 
 use crate::ctx::Ctx;
@@ -10,16 +12,19 @@ use crate::version;
 pub fn run(ctx: &Ctx, local: bool) -> Result<()> {
     if !local {
         let _lock = ctx.layout.lock()?;
-        if let Err(err) = crate::selfupdate::update(ctx) {
-            output::detail(format!("couldn't check for a gelato update: {err:#}"));
-        }
-        super::update::update_buckets(ctx)?;
+        super::update::update_self_and_buckets(ctx, false)?;
     }
+    let installed = Installed::all(&ctx.layout)?;
+    let installed_names: HashSet<String> = installed
+        .iter()
+        .map(|a| a.name.to_ascii_lowercase())
+        .collect();
+    let mut cache = lookup::Cache::new(ctx);
     let mut rows = Vec::new();
-    for app in Installed::all(&ctx.layout)? {
+    for app in &installed {
         let mut info = Vec::new();
-        let latest = if let Ok(found) = lookup::for_installed(ctx, &app) {
-            found.manifest.version
+        let latest = if let Ok(version) = cache.latest_version(app) {
+            version
         } else {
             info.push("Manifest removed".to_owned());
             String::new()
@@ -33,7 +38,7 @@ pub fn run(ctx: &Ctx, local: bool) -> Result<()> {
             .iter()
             .filter(|dep| {
                 let name = lookup::Query::parse(dep).map_or_else(|_| (*dep).clone(), |q| q.name());
-                Installed::read(&ctx.layout, &name).ok().flatten().is_none()
+                !installed_names.contains(&name.to_ascii_lowercase())
             })
             .cloned()
             .collect();

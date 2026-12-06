@@ -61,8 +61,15 @@ impl App<'_> {
     pub fn link(&self) -> Result<()> {
         let fields = self.manifest.fields(self.arch);
         self.persist()?;
-        for bin in fields.bins()? {
-            self.create_shim(&bin)?;
+        let bins = fields.bins()?;
+        if !bins.is_empty() {
+            let shims = self.layout.shims();
+            std::fs::create_dir_all(&shims)?;
+            env::add_path(&[shims.display().to_string()], false)?;
+            let mut launcher_cache = None;
+            for bin in &bins {
+                self.create_shim_cached(bin, &mut launcher_cache)?;
+            }
         }
         self.shortcuts(true)?;
         self.psmodule(true)?;
@@ -127,6 +134,14 @@ impl App<'_> {
     }
 
     fn create_shim(&self, bin: &Bin) -> Result<()> {
+        let shims = self.layout.shims();
+        std::fs::create_dir_all(&shims)?;
+        env::add_path(&[shims.display().to_string()], false)?;
+        let mut launcher_cache = None;
+        self.create_shim_cached(bin, &mut launcher_cache)
+    }
+
+    fn create_shim_cached(&self, bin: &Bin, launcher_cache: &mut Option<Vec<u8>>) -> Result<()> {
         let target = self.dir.join(&bin.target);
         let target = if target.is_file() {
             target
@@ -140,11 +155,12 @@ impl App<'_> {
             );
         };
         let args = bin.args.as_deref().map(|a| self.substitute(a));
-        create_shim(
+        write_shim(
             self.layout,
             &bin.name.to_lowercase(),
             &target,
             args.as_deref(),
+            launcher_cache,
         )
     }
 
@@ -325,6 +341,18 @@ pub fn create_shim(layout: &Layout, name: &str, target: &Path, args: Option<&str
     let shims = layout.shims();
     std::fs::create_dir_all(&shims)?;
     env::add_path(&[shims.display().to_string()], false)?;
+    let mut launcher_cache = None;
+    write_shim(layout, name, target, args, &mut launcher_cache)
+}
+
+fn write_shim(
+    layout: &Layout,
+    name: &str,
+    target: &Path,
+    args: Option<&str>,
+    launcher_cache: &mut Option<Vec<u8>>,
+) -> Result<()> {
+    let shims = layout.shims();
     let base = shims.join(name);
     let path = target.display().to_string();
     let args = args.unwrap_or_default();
@@ -337,7 +365,11 @@ pub fn create_shim(layout: &Layout, name: &str, target: &Path, args: Option<&str
     match ext.as_str() {
         "exe" | "com" => {
             let exe = with_ext("exe");
-            let mut shim = std::fs::read(shim_exe()?)?;
+            let base_bytes = match launcher_cache {
+                Some(bytes) => bytes,
+                None => launcher_cache.insert(std::fs::read(shim_exe()?)?),
+            };
+            let mut shim = base_bytes.clone();
             if is_gui(target) {
                 set_gui_subsystem(&mut shim);
             }
@@ -444,6 +476,12 @@ pub fn providers(layout: &Layout, name: &str) -> Result<Vec<Installed>> {
         .into_iter()
         .filter(|app| provided_bin(app, name).is_some())
         .collect())
+}
+
+/// The first installed app in `apps` whose manifest provides command `name`.
+#[must_use]
+pub fn first_provider<'a>(apps: &'a [Installed], name: &str) -> Option<&'a Installed> {
+    apps.iter().find(|app| provided_bin(app, name).is_some())
 }
 
 /// Points shim `name` at `app`'s command. Returns the command's path within the app.

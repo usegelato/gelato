@@ -69,8 +69,13 @@ pub fn list(cache: &Path) -> Result<Vec<Entry>> {
 
 /// Deletes an app's cached downloads except those of `keep_version`; returns the bytes freed.
 pub fn prune(cache: &Path, app: &str, keep_version: Option<&str>) -> Result<u64> {
+    prune_from(&list(cache)?, app, keep_version)
+}
+
+/// Like [`prune`], using an already-listed cache snapshot to avoid re-scanning `cache` per app.
+pub fn prune_from(entries: &[Entry], app: &str, keep_version: Option<&str>) -> Result<u64> {
     let mut freed = 0;
-    for entry in list(cache)? {
+    for entry in entries {
         if entry.app.eq_ignore_ascii_case(app) && Some(entry.version.as_str()) != keep_version {
             std::fs::remove_file(&entry.path)?;
             freed += entry.size;

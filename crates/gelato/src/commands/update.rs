@@ -17,14 +17,12 @@ const STALE_AFTER: jiff::SignedDuration = jiff::SignedDuration::from_hours(3);
 pub fn run(ctx: &Ctx, apps: &[String], all: bool, force: bool, options: Options) -> Result<()> {
     let _lock = ctx.layout.lock()?;
     if apps.is_empty() && !all {
-        if let Err(err) = selfupdate::update(ctx) {
-            output::warn(format!("{err:#}"));
-        }
-        return update_buckets(ctx);
+        return update_self_and_buckets(ctx, true);
     }
     auto_update(ctx, false)?;
 
     let mut planner = install::Planner::new(ctx, options);
+    let mut cache = lookup::Cache::new(ctx);
     // Apps that can't be updated don't stop the others; they fail the command at the end.
     let mut unplanned = 0;
     for app in super::installed_apps(ctx, apps, all)? {
@@ -36,7 +34,7 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, force: bool, options: Options)
             ));
             continue;
         }
-        let found = match lookup::for_installed(ctx, &app) {
+        let found = match cache.for_installed(&app) {
             Ok(found) => found,
             Err(err) => {
                 output::warn(format!("can't update '{}': {err:#}", app.name));
@@ -126,6 +124,24 @@ pub fn update_buckets(ctx: &Ctx) -> Result<()> {
     config.save()
 }
 
+/// Runs gelato's self-update check concurrently with fetching all buckets.
+pub fn update_self_and_buckets(ctx: &Ctx, warn_on_self_update_error: bool) -> Result<()> {
+    let (self_result, buckets_result) = std::thread::scope(|scope| {
+        let self_handle = scope.spawn(|| selfupdate::update(ctx));
+        let buckets_result = update_buckets(ctx);
+        let self_result = self_handle.join().expect("self-update panicked");
+        (self_result, buckets_result)
+    });
+    if let Err(err) = self_result {
+        if warn_on_self_update_error {
+            output::warn(format!("{err:#}"));
+        } else {
+            output::detail(format!("couldn't check for a gelato update: {err:#}"));
+        }
+    }
+    buckets_result
+}
+
 /// Scoop updates itself and its buckets before installing when it last did so over 3 hours ago.
 pub fn auto_update(ctx: &Ctx, skip: bool) -> Result<()> {
     if skip {
@@ -139,8 +155,5 @@ pub fn auto_update(ctx: &Ctx, skip: bool) -> Result<()> {
     if !stale {
         return Ok(());
     }
-    if let Err(err) = selfupdate::update(ctx) {
-        output::detail(format!("couldn't check for a gelato update: {err:#}"));
-    }
-    update_buckets(ctx)
+    update_self_and_buckets(ctx, false)
 }

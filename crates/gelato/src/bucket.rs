@@ -163,16 +163,7 @@ impl Bucket {
     /// The remote URL, for git buckets.
     #[must_use]
     pub fn url(&self) -> Option<String> {
-        let repo = gix::open(&self.path).ok()?;
-        let remote = repo
-            .find_default_remote(gix::remote::Direction::Fetch)?
-            .ok()?;
-        Some(
-            remote
-                .url(gix::remote::Direction::Fetch)?
-                .to_bstring()
-                .to_string(),
-        )
+        repo_url(&gix::open(&self.path).ok()?)
     }
 
     /// Whether this is one of Scoop's known buckets, judged by its remote URL, not its name.
@@ -184,50 +175,35 @@ impl Bucket {
         })
     }
 
-    /// Commit time of the bucket's latest commit, for git buckets.
-    #[must_use]
-    pub fn updated(&self) -> Option<jiff::Timestamp> {
-        let repo = gix::open(&self.path).ok()?;
-        let commit = repo.find_commit(read_commit(&repo).ok()?).ok()?;
-        jiff::Timestamp::from_second(commit.time().ok()?.seconds).ok()
-    }
-
     /// Reads one manifest; the app name matches case-insensitively.
     pub fn manifest(&self, app: &str) -> Result<Option<Entry>> {
         let file = format!("{app}.json");
         if let Ok(repo) = gix::open(&self.path) {
             let tree = manifest_tree(&repo)?;
-            let found = tree.iter().filter_map(Result::ok).find_map(|e| {
-                let name = e.filename().to_str_lossy();
-                name.eq_ignore_ascii_case(&file).then(|| {
-                    (
-                        name.trim_end_matches(".json").to_owned(),
-                        e.oid().to_owned(),
-                    )
-                })
-            });
-            let Some((name, id)) = found else {
-                return Ok(None);
-            };
-            let blob = repo.find_object(id)?;
-            Ok(Some(Entry {
-                name,
-                json: blob_text(&blob.data)?,
-            }))
+            manifest_from_tree(&repo, &tree, &file)
         } else {
-            let dir = manifest_dir(&self.path);
-            let Some(path) = find_file_ignore_case(&dir, &file)? else {
-                return Ok(None);
-            };
-            let name = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            Ok(Some(Entry {
-                name,
-                json: std::fs::read_to_string(&path)?,
-            }))
+            manifest_from_dir(&manifest_dir(&self.path), &file)
+        }
+    }
+
+    /// Counts manifests without reading or decompressing any blob objects.
+    pub fn manifest_count(&self) -> Result<usize> {
+        if let Ok(repo) = gix::open(&self.path) {
+            Ok(count_in_tree(&manifest_tree(&repo)?))
+        } else {
+            count_in_dir(&manifest_dir(&self.path))
+        }
+    }
+
+    /// Remote URL, latest commit timestamp and manifest count, opening the repository once.
+    pub fn summary(&self) -> Result<(Option<String>, Option<jiff::Timestamp>, usize)> {
+        if let Ok(repo) = gix::open(&self.path) {
+            let url = repo_url(&repo);
+            let updated = repo_updated(&repo);
+            let count = manifest_tree(&repo).map_or(0, |t| count_in_tree(&t));
+            Ok((url, updated, count))
+        } else {
+            Ok((None, None, count_in_dir(&manifest_dir(&self.path))?))
         }
     }
 
@@ -272,6 +248,168 @@ impl Bucket {
         }
         Ok(entries)
     }
+
+    /// Opens the bucket once for repeated manifest lookups (e.g. `status`, `update --all`).
+    pub fn open(&self) -> Result<OpenBucket> {
+        OpenBucket::open(self)
+    }
+}
+
+/// A bucket opened once, with its manifest index in memory for O(1) lookups.
+pub struct OpenBucket {
+    pub name: String,
+    pub is_known: bool,
+    source: OpenSource,
+}
+
+enum OpenSource {
+    Git {
+        repo: Box<gix::Repository>,
+        /// Lowercase app name -> (exact app name, blob oid).
+        index: std::collections::HashMap<String, (String, gix::ObjectId)>,
+    },
+    Dir(PathBuf),
+}
+
+impl OpenBucket {
+    fn open(bucket: &Bucket) -> Result<Self> {
+        if let Ok(repo) = gix::open(&bucket.path) {
+            let is_known = repo_url(&repo).is_some_and(|url| {
+                let url = normalize_url(&url);
+                KNOWN.iter().any(|(_, known)| normalize_url(known) == url)
+            });
+            let mut index = std::collections::HashMap::new();
+            {
+                let tree = manifest_tree(&repo)?;
+                for entry in tree.iter() {
+                    let entry = entry?;
+                    if !entry.mode().is_blob() {
+                        continue;
+                    }
+                    let file = entry.filename().to_str_lossy();
+                    let Some(name) = file.strip_suffix(".json") else {
+                        continue;
+                    };
+                    index.insert(
+                        name.to_ascii_lowercase(),
+                        (name.to_owned(), entry.oid().to_owned()),
+                    );
+                }
+            }
+            Ok(Self {
+                name: bucket.name.clone(),
+                is_known,
+                source: OpenSource::Git {
+                    repo: Box::new(repo),
+                    index,
+                },
+            })
+        } else {
+            Ok(Self {
+                name: bucket.name.clone(),
+                is_known: false,
+                source: OpenSource::Dir(manifest_dir(&bucket.path)),
+            })
+        }
+    }
+
+    /// Reads one manifest; the app name matches case-insensitively.
+    pub fn manifest(&self, app: &str) -> Result<Option<Entry>> {
+        match &self.source {
+            OpenSource::Git { repo, index } => {
+                let Some((name, id)) = index.get(&app.to_ascii_lowercase()) else {
+                    return Ok(None);
+                };
+                let blob = repo.find_object(*id)?;
+                Ok(Some(Entry {
+                    name: name.clone(),
+                    json: blob_text(&blob.data)?,
+                }))
+            }
+            OpenSource::Dir(dir) => manifest_from_dir(dir, &format!("{app}.json")),
+        }
+    }
+}
+
+fn manifest_from_tree(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    file: &str,
+) -> Result<Option<Entry>> {
+    // Fast path: exact case match via git tree binary search.
+    let found = if let Some(entry) = tree.find_entry(file)
+        && entry.mode().is_blob()
+    {
+        let name = entry.filename().to_str_lossy();
+        Some((name.trim_end_matches(".json").to_owned(), entry.object_id()))
+    } else {
+        tree.iter().filter_map(Result::ok).find_map(|e| {
+            let name = e.filename().to_str_lossy();
+            (e.mode().is_blob() && name.eq_ignore_ascii_case(file)).then(|| {
+                (
+                    name.trim_end_matches(".json").to_owned(),
+                    e.oid().to_owned(),
+                )
+            })
+        })
+    };
+    let Some((name, id)) = found else {
+        return Ok(None);
+    };
+    let blob = repo.find_object(id)?;
+    Ok(Some(Entry {
+        name,
+        json: blob_text(&blob.data)?,
+    }))
+}
+
+fn manifest_from_dir(dir: &Path, file: &str) -> Result<Option<Entry>> {
+    let Some(path) = find_file_ignore_case(dir, file)? else {
+        return Ok(None);
+    };
+    let name = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    Ok(Some(Entry {
+        name,
+        json: std::fs::read_to_string(&path)?,
+    }))
+}
+
+fn count_in_tree(tree: &gix::Tree<'_>) -> usize {
+    tree.iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.mode().is_blob() && e.filename().ends_with(b".json"))
+        .count()
+}
+
+fn count_in_dir(dir: &Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.path().extension().is_some_and(|e| e == "json") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn repo_url(repo: &gix::Repository) -> Option<String> {
+    let remote = repo
+        .find_default_remote(gix::remote::Direction::Fetch)?
+        .ok()?;
+    Some(
+        remote
+            .url(gix::remote::Direction::Fetch)?
+            .to_bstring()
+            .to_string(),
+    )
+}
+
+fn repo_updated(repo: &gix::Repository) -> Option<jiff::Timestamp> {
+    let commit = repo.find_commit(read_commit(repo).ok()?).ok()?;
+    jiff::Timestamp::from_second(commit.time().ok()?.seconds).ok()
 }
 
 /// The commit to read: `origin/HEAD` in Scoop's clones, `HEAD` in gelato's bare clones.

@@ -24,7 +24,7 @@ pub fn run(ctx: &Ctx, command: BucketCommand) -> Result<()> {
             let result = Bucket::add(&ctx.layout, &name, &url);
             spinner.finish_and_clear();
             let bucket = result?;
-            let count = bucket.manifests()?.len();
+            let count = bucket.manifest_count()?;
             output::summary(format!("Added bucket {name}"), start.elapsed());
             output::change(
                 &Change::Added,
@@ -36,13 +36,12 @@ pub fn run(ctx: &Ctx, command: BucketCommand) -> Result<()> {
         BucketCommand::List => {
             let mut rows = Vec::new();
             for bucket in Bucket::all(&ctx.layout)? {
+                let (url, updated, count) = bucket.summary().unwrap_or((None, None, 0));
                 rows.push(vec![
                     bucket.name.clone(),
-                    bucket
-                        .url()
-                        .unwrap_or_else(|| bucket.path.display().to_string()),
-                    bucket.updated().map_or_default(super::format_time),
-                    bucket.manifests().map_or_default(|m| m.len().to_string()),
+                    url.unwrap_or_else(|| bucket.path.display().to_string()),
+                    updated.map_or_default(super::format_time),
+                    count.to_string(),
                 ]);
             }
             super::table(&["Name", "Source", "Updated", "Manifests"], &rows);
