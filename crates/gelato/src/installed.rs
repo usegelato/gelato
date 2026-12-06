@@ -82,6 +82,10 @@ impl Installed {
 
     /// Reads an installed app. `Ok(None)` if it isn't installed.
     pub fn read(layout: &Layout, name: &str) -> Result<Option<Self>> {
+        Self::read_inner(layout, name, true)
+    }
+
+    fn read_inner(layout: &Layout, name: &str, resolve_case: bool) -> Result<Option<Self>> {
         validate_name(name)?;
         let dir = layout.current(name);
         if !dir.is_dir() {
@@ -101,7 +105,11 @@ impl Installed {
             }
             None => InstallInfo::default(),
         };
-        let name = dir_name(layout, name);
+        let name = if resolve_case {
+            dir_name(layout, name)
+        } else {
+            name.to_owned()
+        };
         Ok(Some(Self {
             name,
             dir,
@@ -120,7 +128,8 @@ impl Installed {
     pub fn all(layout: &Layout) -> Result<Vec<Self>> {
         let mut apps = Vec::new();
         for name in app_dirs(layout)? {
-            match Self::read(layout, &name) {
+            // `app_dirs` already read the exact on-disk casing from `read_dir`.
+            match Self::read_inner(layout, &name, false) {
                 Ok(Some(app)) => apps.push(app),
                 Ok(None) => {}
                 Err(err) => crate::output::warn(format!("skipping '{name}': {err:#}")),

@@ -93,7 +93,6 @@ impl Http {
                 Err(failure) => return Err(failure.error),
             }
         }
-        partial.file.sync_all()?;
         Ok(partial.hasher.finish())
     }
 

@@ -1,10 +1,12 @@
 //! Finds the manifest for what the user typed: `app`, `bucket/app`, a manifest URL or a path.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
-use crate::bucket::Bucket;
+use crate::bucket::{Bucket, OpenBucket};
 use crate::ctx::Ctx;
 use crate::installed::Installed;
 use crate::manifest::{Manifest, validate_name};
@@ -113,6 +115,94 @@ pub fn find(ctx: &Ctx, input: &str) -> Result<Found> {
             }
             find_in_buckets(ctx, name)
         }
+    }
+}
+
+/// Caches opened buckets across repeated lookups (`status`, `update --all`), so each bucket's
+/// git repository and manifest tree are opened once instead of once per installed app.
+pub struct Cache<'a> {
+    ctx: &'a Ctx,
+    buckets: HashMap<String, Option<OpenBucket>>,
+}
+
+impl<'a> Cache<'a> {
+    #[must_use]
+    pub fn new(ctx: &'a Ctx) -> Self {
+        Self {
+            ctx,
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn bucket(&mut self, name: &str) -> Result<Option<&OpenBucket>> {
+        let key = name.to_ascii_lowercase();
+        if !self.buckets.contains_key(&key) {
+            let opened = Bucket::find(&self.ctx.layout, name)?
+                .map(|b| b.open())
+                .transpose()?;
+            self.buckets.insert(key.clone(), opened);
+        }
+        Ok(self.buckets.get(&key).and_then(Option::as_ref))
+    }
+
+    /// The latest manifest for an installed app, reusing opened buckets.
+    pub fn for_installed(&mut self, app: &Installed) -> Result<Found> {
+        let Some(bucket_name) = app.info.bucket.as_deref() else {
+            return for_installed(self.ctx, app);
+        };
+        let (open_name, open_is_known, entry) = {
+            let open = self.bucket(bucket_name)?.with_context(|| {
+                format!(
+                    "'{}' came from bucket '{bucket_name}', which isn't added anymore",
+                    app.name
+                )
+            })?;
+            let entry = open
+                .manifest(&app.name)?
+                .with_context(|| format!("bucket '{bucket_name}' no longer has '{}'", app.name))?;
+            (open.name.clone(), open.is_known, entry)
+        };
+        let manifest = Manifest::from_json(&entry.json)
+            .with_context(|| format!("invalid manifest '{open_name}/{}'", entry.name))?;
+        let trusted = open_is_known
+            || self
+                .ctx
+                .config
+                .get_list("trusted_buckets")
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&open_name));
+        Ok(Found {
+            name: entry.name,
+            bucket: Some(open_name),
+            url: None,
+            manifest,
+            json: entry.json,
+            trusted,
+        })
+    }
+
+    /// Only the latest version string for an installed app, skipping full manifest parsing.
+    pub fn latest_version(&mut self, app: &Installed) -> Result<String> {
+        #[derive(Deserialize)]
+        struct VersionOnly {
+            version: String,
+        }
+        let Some(bucket_name) = app.info.bucket.as_deref() else {
+            return Ok(for_installed(self.ctx, app)?.manifest.version);
+        };
+        let open = self.bucket(bucket_name)?.with_context(|| {
+            format!(
+                "'{}' came from bucket '{bucket_name}', which isn't added anymore",
+                app.name
+            )
+        })?;
+        let entry = open
+            .manifest(&app.name)?
+            .with_context(|| format!("bucket '{bucket_name}' no longer has '{}'", app.name))?;
+        let parsed: VersionOnly =
+            serde_json::from_str(entry.json.trim_start_matches('\u{feff}'))
+                .with_context(|| format!("invalid manifest '{}/{}'", open.name, entry.name))?;
+        Ok(parsed.version)
     }
 }
 

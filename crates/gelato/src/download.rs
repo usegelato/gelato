@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -39,6 +39,20 @@ pub fn fetch(
     requests: &[Request],
     options: Options,
 ) -> Vec<Result<PathBuf>> {
+    fetch_with(http, cache_dir, requests, options, |stream| {
+        (0..requests.len()).map(|i| stream.wait(i)).collect()
+    })
+}
+
+/// Like [`fetch`], but lets `consume` start working on earlier requests as soon as their
+/// downloads finish while later requests keep downloading in the background.
+pub fn fetch_with<T>(
+    http: &Http,
+    cache_dir: &Path,
+    requests: &[Request],
+    options: Options,
+    consume: impl FnOnce(&Stream<'_>) -> T,
+) -> T {
     let start = Instant::now();
     // The first request for each cache file, and which of those each request shares.
     let mut unique: Vec<&Request> = Vec::new();
@@ -57,9 +71,17 @@ pub fn fetch(
         }));
     }
 
-    let results: Vec<OnceLock<Result<Fetched>>> = unique.iter().map(|_| OnceLock::new()).collect();
+    let slots: Vec<(Mutex<Option<Result<Fetched>>>, Condvar)> = unique
+        .iter()
+        .map(|_| (Mutex::new(None), Condvar::new()))
+        .collect();
     let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+    let stream = Stream {
+        slots: &slots,
+        shares: &shares,
+    };
+
+    let output = std::thread::scope(|scope| {
         for _ in 0..PARALLEL.min(unique.len()) {
             scope.spawn(|| {
                 loop {
@@ -67,19 +89,24 @@ pub fn fetch(
                     let Some(request) = unique.get(i) else {
                         break;
                     };
-                    let _ = results[i].set(fetch_one(http, cache_dir, request, options));
+                    let result = fetch_one(http, cache_dir, request, options);
+                    let (lock, ready) = &slots[i];
+                    *lock.lock().expect("download slot poisoned") = Some(result);
+                    ready.notify_all();
                 }
             });
         }
+        consume(&stream)
     });
 
-    let results: Vec<Result<Fetched>> = results
-        .into_iter()
-        .map(|result| result.into_inner().expect("every request ran"))
-        .collect();
-    let downloaded = results
+    let downloaded = slots
         .iter()
-        .filter(|r| r.as_ref().is_ok_and(|f| f.downloaded))
+        .filter(|(lock, _)| {
+            lock.lock()
+                .expect("download slot poisoned")
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|f| f.downloaded))
+        })
         .count();
     if downloaded > 0 {
         output::summary(
@@ -87,13 +114,28 @@ pub fn fetch(
             start.elapsed(),
         );
     }
-    shares
-        .into_iter()
-        .map(|i| match &results[i] {
+    output
+}
+
+/// Handle passed to [`fetch_with`]'s consumer to wait for individual requests in order.
+pub struct Stream<'a> {
+    slots: &'a [(Mutex<Option<Result<Fetched>>>, Condvar)],
+    shares: &'a [usize],
+}
+
+impl Stream<'_> {
+    /// Blocks until request `index` has finished and returns its cache path.
+    pub fn wait(&self, index: usize) -> Result<PathBuf> {
+        let (lock, ready) = &self.slots[self.shares[index]];
+        let mut guard = lock.lock().expect("download slot poisoned");
+        while guard.is_none() {
+            guard = ready.wait(guard).expect("download slot poisoned");
+        }
+        match guard.as_ref().expect("just waited for Some") {
             Ok(fetched) => Ok(fetched.path.clone()),
             Err(err) => Err(anyhow!("{err:#}")),
-        })
-        .collect()
+        }
+    }
 }
 
 struct Fetched {
@@ -147,9 +189,13 @@ fn fetch_one(
     let partial = PathBuf::from(format!("{}.download", path.display()));
     output::detail(format!("downloading {url}"));
     let bar = output::download_bar(&format!("{} {file_name}", request.app));
+    let mut known_total = None;
     let result = http.download(url, &partial, &request.cookies, algorithm, |total, done| {
-        if let Some(total) = total {
-            output::set_total(&bar, total);
+        if total != known_total {
+            if let Some(total) = total {
+                output::set_total(&bar, total);
+            }
+            known_total = total;
         }
         bar.set_position(done);
     });

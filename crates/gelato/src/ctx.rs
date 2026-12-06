@@ -1,6 +1,6 @@
 //! What every command needs: config, layout and (lazily) an HTTP client.
 
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 
@@ -13,7 +13,7 @@ use crate::manifest::Arch;
 pub struct Ctx {
     pub config: Config,
     pub layout: Layout,
-    http: OnceCell<Http>,
+    http: OnceLock<Http>,
 }
 
 impl Ctx {
@@ -23,7 +23,7 @@ impl Ctx {
         Ok(Self {
             config,
             layout,
-            http: OnceCell::new(),
+            http: OnceLock::new(),
         })
     }
 
