@@ -224,13 +224,21 @@ foreach ($bench in $benchmarks) {
             '--export-json', (Join-Path $Out "$($bench.name)-$name.json"),
             '--command-name', "$name $($bench.args)"
         )
+        $command = "$(Get-BenchCommand $name) $($bench.args)"
         if ($bench.prepare) {
+            # One untimed run with its output shown, which has to do its job: hyperfine only sees
+            # the exit code, and a command that does nothing would look very fast.
+            Reset-Tool $name $bench.prepare
+            $exe, $arguments = $command -split ' '
+            & $exe @arguments
+            if ($LASTEXITCODE -ne 0) { throw "$command failed ($LASTEXITCODE)" }
+            Assert-State $name $(if ($bench.name -eq 'install') { 'installed' } else { 'clean' })
             $hyperfine += '--prepare', ("pwsh -NoProfile -File $(ConvertTo-Slash $PSCommandPath) " +
                 "-Prepare $($bench.prepare) -Tool $name -Apps $($Apps -join ',')")
         } else {
             $hyperfine += '--warmup', '1'
         }
-        hyperfine @hyperfine "$(Get-BenchCommand $name) $($bench.args)"
+        hyperfine @hyperfine $command
         if ($LASTEXITCODE -ne 0) { throw "hyperfine failed for $name $($bench.args)" }
         # The timed command has to have done its job, or the time means nothing.
         if ($bench.name -eq 'install') { Assert-State $name 'installed' }
