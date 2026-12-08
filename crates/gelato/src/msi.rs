@@ -654,6 +654,185 @@ mod tests {
         assert_eq!(long_name("README.txt"), "README.txt");
     }
 
+    /// A `File` row: key, component, file name, attributes and sequence.
+    type TestFile<'a> = (&'a str, &'a str, &'a str, i32, i32);
+
+    /// Writes an MSI with two directories (`App Dir` and `App Dir\bin`) and their components
+    /// `Main` and `Tools`, the given files, and one cabinet: `#name` is embedded as a stream
+    /// holding `cabinet`, any other name is only referenced (it goes next to the MSI).
+    fn write_msi(path: &Path, files: &[TestFile<'_>], cabinet_name: &str, cabinet: &[u8]) {
+        use msi::{Column, Insert, Value};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        let mut package = msi::Package::create(msi::PackageType::Installer, file).unwrap();
+        package
+            .summary_info_mut()
+            .set_word_count(WORD_COUNT_COMPRESSED);
+        let text = |s: &str| Value::from(s);
+        package
+            .create_table(
+                "Directory",
+                vec![
+                    Column::build("Directory").primary_key().id_string(72),
+                    Column::build("Directory_Parent").nullable().id_string(72),
+                    Column::build("DefaultDir").text_string(255),
+                ],
+            )
+            .unwrap();
+        package
+            .insert_rows(Insert::into("Directory").rows(vec![
+                vec![text("TARGETDIR"), Value::Null, text("SourceDir")],
+                vec![text("APP"), text("TARGETDIR"), text("APPDIR~1|App Dir")],
+                vec![text("BIN"), text("APP"), text("bin")],
+            ]))
+            .unwrap();
+        package
+            .create_table(
+                "Component",
+                vec![
+                    Column::build("Component").primary_key().id_string(72),
+                    Column::build("Directory_").id_string(72),
+                ],
+            )
+            .unwrap();
+        package
+            .insert_rows(Insert::into("Component").rows(vec![
+                vec![text("Main"), text("APP")],
+                vec![text("Tools"), text("BIN")],
+            ]))
+            .unwrap();
+        package
+            .create_table(
+                "File",
+                vec![
+                    Column::build("File").primary_key().id_string(72),
+                    Column::build("Component_").id_string(72),
+                    Column::build("FileName").text_string(255),
+                    Column::build("Attributes").nullable().int16(),
+                    Column::build("Sequence").int16(),
+                ],
+            )
+            .unwrap();
+        package
+            .insert_rows(
+                Insert::into("File").rows(
+                    files
+                        .iter()
+                        .map(|(key, component, name, attributes, sequence)| {
+                            vec![
+                                text(key),
+                                text(component),
+                                text(name),
+                                Value::from(*attributes),
+                                Value::from(*sequence),
+                            ]
+                        })
+                        .collect(),
+                ),
+            )
+            .unwrap();
+        package
+            .create_table(
+                "Media",
+                vec![
+                    Column::build("DiskId").primary_key().int16(),
+                    Column::build("Cabinet").nullable().string(255),
+                ],
+            )
+            .unwrap();
+        package
+            .insert_rows(Insert::into("Media").row(vec![Value::from(1), text(cabinet_name)]))
+            .unwrap();
+        if let Some(stream) = cabinet_name.strip_prefix('#') {
+            package
+                .write_stream(stream)
+                .unwrap()
+                .write_all(cabinet)
+                .unwrap();
+        }
+        package.flush().unwrap();
+    }
+
+    #[test]
+    fn msis_unpack_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cabinet = build(&[(
+            ::cab::CompressionType::MsZip,
+            vec![
+                ("readme", b"read me".to_vec()),
+                ("tool32", data(6, 30_000)),
+                ("tool64", data(7, 50_000)),
+                ("empty", Vec::new()),
+            ],
+        )]);
+        // tool32 and tool64 land on one path (names differ in case only): the later one stays.
+        let files = [
+            ("readme", "Main", "README~1.TXT|readme.txt", 0, 1),
+            ("tool32", "Tools", "tool.exe", 0, 2),
+            ("tool64", "Tools", "TOOL.EXE", 0, 3),
+            ("empty", "Main", "empty.dat", 0, 4),
+        ];
+        let check = |out: &Path| {
+            let app = out.join("App Dir");
+            assert_eq!(std::fs::read(app.join("readme.txt")).unwrap(), b"read me");
+            assert_eq!(
+                std::fs::read(app.join(r"bin\tool.exe")).unwrap(),
+                data(7, 50_000)
+            );
+            assert_eq!(std::fs::read(app.join("empty.dat")).unwrap(), b"");
+        };
+
+        let embedded = dir.path().join("embedded.msi");
+        write_msi(&embedded, &files, "#data.cab", &cabinet);
+        extract(&embedded, &dir.path().join("a")).unwrap();
+        check(&dir.path().join("a"));
+
+        let external = dir.path().join("external.msi");
+        write_msi(&external, &files, "data1.cab", &[]);
+        let missing = extract(&external, &dir.path().join("b")).unwrap_err();
+        assert!(missing.is::<Unsupported>(), "{missing:#}");
+        std::fs::write(dir.path().join("data1.cab"), &cabinet).unwrap();
+        extract(&external, &dir.path().join("b")).unwrap();
+        check(&dir.path().join("b"));
+    }
+
+    #[test]
+    fn msis_extract_cant_handle_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let cabinet = build(&[(
+            ::cab::CompressionType::None,
+            vec![("readme", b"read me".to_vec())],
+        )]);
+        let fails = |name: &str, files: &[TestFile<'_>]| {
+            let msi = dir.path().join(format!("{name}.msi"));
+            write_msi(&msi, files, "#data.cab", &cabinet);
+            extract(&msi, &dir.path().join(name)).unwrap_err()
+        };
+
+        let uncompressed = fails(
+            "loose",
+            &[("readme", "Main", "readme.txt", FILE_NONCOMPRESSED, 1)],
+        );
+        assert!(uncompressed.is::<Unsupported>(), "{uncompressed:#}");
+        let unknown = fails("unknown", &[("readme", "Nowhere", "readme.txt", 0, 1)]);
+        assert!(!unknown.is::<Unsupported>(), "{unknown:#}");
+        assert!(format!("{unknown:#}").contains("Nowhere"), "{unknown:#}");
+        let ghost = fails(
+            "ghost",
+            &[
+                ("readme", "Main", "readme.txt", 0, 1),
+                ("ghost", "Main", "ghost.txt", 0, 2),
+            ],
+        );
+        // Perhaps on another disk: msiexec may know where, so it gets to try.
+        assert!(ghost.is::<Unsupported>(), "{ghost:#}");
+    }
+
     #[test]
     fn non_msi_files_fail() {
         let dir = tempfile::tempdir().unwrap();

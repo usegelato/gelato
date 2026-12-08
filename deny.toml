@@ -7,7 +7,7 @@ ignore = []
 
 [licenses]
 # Permissive licenses only (gelato itself is MIT).
-allow = ["Apache-2.0", "MIT", "MIT-0", "Unicode-3.0", "Zlib", "bzip2-1.0.6"]
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "MIT-0", "Unicode-3.0", "Zlib", "bzip2-1.0.6"]
 confidence-threshold = 0.8
 # The workspace crates aren't published to a registry.
 private = { ignore = true }
