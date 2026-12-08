@@ -19,7 +19,9 @@ indicatif = "0.18.6"
 jiff = "1.1.0"
 junction = "2.1.0"
 lzma-rust2 = "0.26.0"
+lzxd = "0.2"
 md-5 = "0.11.0"
+msi = "0.11.1"
 owo-colors = "4.4.2"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls", "system-proxy"] }
@@ -42,3 +44,4 @@ workspace = true
 # The 7z writer, for test archives.
 sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["compress"] }
 proptest = "1.12.0"
+cab = "0.6"

@@ -225,7 +225,7 @@ pub fn extract(
             std::io::copy(&mut decompressor(archive, compression)?, &mut out)?;
             Ok(temp.clone())
         }
-        Method::Msi => msiexec(archive, &temp),
+        Method::Msi => msi(archive, &temp),
         Method::External7z => seven_zip(layout, archive, &temp).map(|()| temp.clone()),
         // innounp applies `extract_dir` itself.
         Method::Inno => innounp(layout, archive, &temp, extract_dir.take()).map(|()| temp.clone()),
@@ -643,10 +643,34 @@ fn decompressor(archive: &Path, compression: Compression) -> Result<Box<dyn Read
     })
 }
 
+/// Unpacks an MSI as an administrative install does, into `temp\SourceDir`: natively when
+/// [`crate::msi`] can, else with msiexec. Returns the unpacked root.
+pub fn msi(archive: &Path, temp: &Path) -> Result<PathBuf> {
+    let target = temp.join("SourceDir");
+    match crate::msi::extract(archive, &target) {
+        Ok(()) => return Ok(target),
+        Err(err) => {
+            crate::output::detail(format_args!(
+                "{}: {err:#}; unpacking it with msiexec",
+                archive.display()
+            ));
+            if target.exists() {
+                std::fs::remove_dir_all(&target)?;
+            }
+        }
+    }
+    msiexec(archive, temp)
+}
+
+/// The named mutex held around msiexec, by gelato and by its manifest scripts' fallback:
+/// Windows runs one installation at a time and fails the others (error 1618).
+pub const MSIEXEC_LOCK: &str = r"Local\gelato-msiexec";
+
 /// `msiexec /a`: an administrative install, which only unpacks. Returns the unpacked root.
 fn msiexec(archive: &Path, temp: &Path) -> Result<PathBuf> {
     let target = temp.join("SourceDir");
     let log = temp.join("msi.log");
+    let _lock = crate::sys::NamedLock::acquire(MSIEXEC_LOCK)?;
     let status = Command::new("msiexec.exe")
         .arg("/a")
         .arg(archive)

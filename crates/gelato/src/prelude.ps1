@@ -201,10 +201,21 @@ function Expand-MsiArchive {
         $DestinationPath = "$DestinationPath\_tmp"
     }
     $LogPath = "$(Split-Path $Path)\msi.log"
-    $ArgList = @('/a', "`"$Path`"", '/qn', "TARGETDIR=`"$DestinationPath\SourceDir`"", '/lwe', "`"$LogPath`"")
-    if ($Switches) { $ArgList += (-split $Switches) }
-    if (!(Invoke-ExternalCommand 'msiexec.exe' $ArgList)) {
-        abort "Failed to extract files from $Path.`nLog file:`n  $(friendly_path $LogPath)"
+    # gelato unpacks it natively when it can (msiexec takes seconds and runs one at a time);
+    # extra msiexec switches need msiexec.
+    $native = $false
+    if (!$Switches) {
+        & $env:GELATO_EXE expand-msi $Path "$DestinationPath\SourceDir" 2>&1 | Out-Null
+        $native = $LASTEXITCODE -eq 0
+        if (!$native -and (Test-Path "$DestinationPath\SourceDir")) { Remove-Item "$DestinationPath\SourceDir" -Recurse -Force }
+    }
+    if (!$native) {
+        $ArgList = @('/a', "`"$Path`"", '/qn', "TARGETDIR=`"$DestinationPath\SourceDir`"", '/lwe', "`"$LogPath`"")
+        if ($Switches) { $ArgList += (-split $Switches) }
+        $ok = Use-Lock 'Local\gelato-msiexec' { Invoke-ExternalCommand 'msiexec.exe' $ArgList }
+        if (!$ok) {
+            abort "Failed to extract files from $Path.`nLog file:`n  $(friendly_path $LogPath)"
+        }
     }
     if ($ExtractDir -and (Test-Path "$DestinationPath\SourceDir")) {
         movedir "$DestinationPath\SourceDir\$ExtractDir" $OriDestinationPath | Out-Null
@@ -299,8 +310,9 @@ function Expand-DarkArchive {
 
 # Environment variables (user scope). Changes hold gelato's environment mutex (env.rs): apps
 # install in parallel, and two read-change-writes of PATH at once would lose one.
-function Use-EnvLock([scriptblock] $Body) {
-    $mutex = [System.Threading.Mutex]::new($false, 'Local\gelato-environment')
+function Use-EnvLock([scriptblock] $Body) { Use-Lock 'Local\gelato-environment' $Body }
+function Use-Lock([string] $Name, [scriptblock] $Body) {
+    $mutex = [System.Threading.Mutex]::new($false, $Name)
     try { [void] $mutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
     try { . $Body } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }

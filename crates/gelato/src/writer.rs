@@ -127,7 +127,10 @@ impl Writers {
                 if queue.closed {
                     return;
                 }
-                queue = self.work.wait(queue).unwrap_or_else(PoisonError::into_inner);
+                queue = self
+                    .work
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
             };
             drop(queue);
             let result = File::create(&path)
@@ -160,16 +163,27 @@ mod tests {
         let count = with_writers(|w| {
             for i in 0..200 {
                 let data = vec![u8::try_from(i % 256).unwrap(); i * 10];
-                w.write_from(dir.path().join(format!("{i}.bin")), data.len() as u64, &mut data.as_slice())?;
+                w.write_from(
+                    dir.path().join(format!("{i}.bin")),
+                    data.len() as u64,
+                    &mut data.as_slice(),
+                )?;
             }
             // One big enough to be written inline.
             let big = vec![7u8; usize::try_from(INLINE).unwrap() + 1];
-            w.write_from(dir.path().join("big.bin"), big.len() as u64, &mut big.as_slice())?;
+            w.write_from(
+                dir.path().join("big.bin"),
+                big.len() as u64,
+                &mut big.as_slice(),
+            )?;
             Ok(())
         })
         .map(|()| std::fs::read_dir(dir.path()).unwrap().count());
         assert_eq!(count.unwrap(), 201);
-        assert_eq!(std::fs::read(dir.path().join("42.bin")).unwrap(), vec![42u8; 420]);
+        assert_eq!(
+            std::fs::read(dir.path().join("42.bin")).unwrap(),
+            vec![42u8; 420]
+        );
     }
 
     #[test]

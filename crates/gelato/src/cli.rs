@@ -144,6 +144,13 @@ pub enum Command {
     #[command(hide = true)]
     Setup,
 
+    /// Unpack an MSI into a folder as `msiexec /a` would (for manifest scripts)
+    #[command(hide = true)]
+    ExpandMsi {
+        msi: std::path::PathBuf,
+        target: std::path::PathBuf,
+    },
+
     /// Manage shims
     #[command(subcommand)]
     Shim(ShimCommand),

@@ -737,7 +737,10 @@ fn roll_back(ctx: &Ctx, task: &Task, err: anyhow::Error) -> anyhow::Error {
         arch: task.arch,
         dir: &current,
     };
-    let _ = { let _exclusive = exclusive(); app.unlink() };
+    let _ = {
+        let _exclusive = exclusive();
+        app.unlink()
+    };
     let _ = std::fs::remove_dir_all(&current);
     if let Some(previous) = &task.previous
         && rename_retrying(&layout.app(name).join(BACKUP), &current).is_ok()

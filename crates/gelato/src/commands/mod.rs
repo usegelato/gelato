@@ -52,6 +52,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Rollback { apps } => update::rollback(&ctx, &apps),
         Command::Search { query, json } => search::run(&ctx, query.as_deref(), json.json),
         Command::Setup => setup::run(&ctx),
+        Command::ExpandMsi { msi, target } => crate::msi::extract(&msi, &target),
         Command::Shim(command) => shim::run(&ctx, command),
         Command::Status { local, json } => status::run(&ctx, local, json.json),
         Command::Unhold { apps } => query::hold(&ctx, &apps, false),

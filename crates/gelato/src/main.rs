@@ -20,6 +20,7 @@ mod link;
 mod lookup;
 mod manifest;
 mod mismatch;
+mod msi;
 mod output;
 mod schedule;
 mod script;
