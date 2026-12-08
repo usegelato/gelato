@@ -40,20 +40,20 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Hold { apps } => query::hold(&ctx, &apps, true),
         Command::Home { app } => query::home(&ctx, &app),
         Command::Import { file } => export::import(&ctx, &file),
-        Command::Info { app } => info::run(&ctx, &app),
+        Command::Info { app, json } => info::run(&ctx, &app, json.json),
         Command::Install {
             apps,
             independent,
             fetch,
         } => install::install(&ctx, &apps, independent, &fetch),
-        Command::List { query } => list::run(&ctx, query.as_deref()),
+        Command::List { query, json } => list::run(&ctx, query.as_deref(), json.json),
         Command::Prefix { app } => query::prefix(&ctx, &app),
         Command::Reset { apps } => reset::run(&ctx, &apps),
         Command::Rollback { apps } => update::rollback(&ctx, &apps),
-        Command::Search { query } => search::run(&ctx, query.as_deref()),
+        Command::Search { query, json } => search::run(&ctx, query.as_deref(), json.json),
         Command::Setup => setup::run(&ctx),
         Command::Shim(command) => shim::run(&ctx, command),
-        Command::Status { local } => status::run(&ctx, local),
+        Command::Status { local, json } => status::run(&ctx, local, json.json),
         Command::Unhold { apps } => query::hold(&ctx, &apps, false),
         Command::Uninstall { apps, purge, yes } => install::uninstall(&ctx, &apps, purge, yes),
         Command::Update {
@@ -73,7 +73,7 @@ pub fn run(cli: Cli) -> Result<()> {
             };
             update::run(&ctx, &apps, all, force, scheduled, options)
         }
-        Command::Which { command } => query::which(&ctx, &command),
+        Command::Which { command, json } => query::which(&ctx, &command, json.json),
     }
 }
 
@@ -134,6 +134,12 @@ fn print_table(headers: &[&str], rows: &[Vec<String>], dim_last: bool) {
             _ => anstream::println!("{}", line(row.clone())),
         }
     }
+}
+
+/// Prints `value` as pretty JSON on stdout: what `--json` shows.
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    anstream::println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
 }
 
 /// `2026-12-02 17:50`, local time.

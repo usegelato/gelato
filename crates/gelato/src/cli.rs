@@ -94,7 +94,11 @@ pub enum Command {
     Import { file: String },
 
     /// Show information about an app
-    Info { app: String },
+    Info {
+        app: String,
+        #[command(flatten)]
+        json: JsonArg,
+    },
 
     /// Install apps
     Install {
@@ -108,7 +112,11 @@ pub enum Command {
     },
 
     /// List installed apps
-    List { query: Option<String> },
+    List {
+        query: Option<String>,
+        #[command(flatten)]
+        json: JsonArg,
+    },
 
     /// Show the install path of an app
     Prefix { app: String },
@@ -126,7 +134,11 @@ pub enum Command {
     },
 
     /// Search available apps
-    Search { query: Option<String> },
+    Search {
+        query: Option<String>,
+        #[command(flatten)]
+        json: JsonArg,
+    },
 
     /// Set up gelato from the folder it was unpacked to (run by the installer)
     #[command(hide = true)]
@@ -141,6 +153,8 @@ pub enum Command {
         /// Only check installed apps; don't fetch buckets or check for a gelato update
         #[arg(short, long)]
         local: bool,
+        #[command(flatten)]
+        json: JsonArg,
     },
 
     /// Allow held apps to be updated again
@@ -185,7 +199,19 @@ pub enum Command {
     },
 
     /// Show the path of a command
-    Which { command: String },
+    Which {
+        command: String,
+        #[command(flatten)]
+        json: JsonArg,
+    },
+}
+
+/// `--json`, for commands whose output scripts may want to read.
+#[derive(Debug, Args, Clone, Copy)]
+pub struct JsonArg {
+    /// Print JSON instead of a table, for scripts
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Options shared by commands that fetch and verify app archives.

@@ -38,12 +38,39 @@ pub fn home(ctx: &Ctx, app: &str) -> Result<()> {
 }
 
 /// `which`: the program a command runs, through its shim if it has one.
-pub fn which(ctx: &Ctx, command: &str) -> Result<()> {
+pub fn which(ctx: &Ctx, command: &str, json: bool) -> Result<()> {
+    let (path, shim) = resolve(ctx, command)?;
+    if json {
+        #[derive(serde::Serialize)]
+        struct Which<'a> {
+            command: &'a str,
+            path: PathBuf,
+            /// The shim that runs it, when gelato (or Scoop) made one.
+            shim: Option<PathBuf>,
+        }
+        return super::print_json(&Which {
+            command,
+            path,
+            shim,
+        });
+    }
+    anstream::println!("{}", path.display());
+    Ok(())
+}
+
+/// The program `command` runs and the shim it runs through, if any.
+fn resolve(ctx: &Ctx, command: &str) -> Result<(PathBuf, Option<PathBuf>)> {
     let base = ctx.layout.shims().join(command.to_lowercase());
     for ext in ["shim", "cmd", "ps1"] {
-        if let Some(target) = shim_target(&PathBuf::from(format!("{}.{ext}", base.display()))) {
-            anstream::println!("{}", target.display());
-            return Ok(());
+        let shim = PathBuf::from(format!("{}.{ext}", base.display()));
+        if let Some(target) = shim_target(&shim) {
+            // The program users call: the .exe beside a .shim file.
+            let shim = if ext == "shim" {
+                shim.with_extension("exe")
+            } else {
+                shim
+            };
+            return Ok((target, Some(shim)));
         }
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -52,8 +79,7 @@ pub fn which(ctx: &Ctx, command: &str) -> Result<()> {
         .flat_map(|dir| exts.iter().map(move |e| dir.join(format!("{command}{e}"))))
         .find(|p| p.is_file())
         .with_context(|| format!("'{command}' not found"))?;
-    anstream::println!("{}", found.display());
-    Ok(())
+    Ok((found, None))
 }
 
 pub fn hold(ctx: &Ctx, apps: &[String], hold: bool) -> Result<()> {

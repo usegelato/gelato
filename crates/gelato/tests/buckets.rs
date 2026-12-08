@@ -226,6 +226,18 @@ fn apps_in_known_buckets_that_arent_added_are_pointed_out() {
         assert!(search.stdout.contains(text), "{text}: {search}");
     }
     assert!(!search.stdout.contains("scripts"), "{search}");
+    let json: serde_json::Value =
+        serde_json::from_str(&world.ok(&["search", "^vscodium$", "--json"]).stdout).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([{
+            "name": "vscodium",
+            "version": null,
+            "bucket": "extras",
+            "bucket_added": false,
+            "binaries": [],
+        }])
+    );
 
     // Nothing anywhere: the plain error.
     let run = world.fails(&["install", "nothing-like-it"]);

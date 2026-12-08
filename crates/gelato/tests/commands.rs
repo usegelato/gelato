@@ -128,6 +128,70 @@ fn hold_blocks_updates_until_unhold() {
     world.fails(&["hold", "nope"]);
 }
 
+/// `--json` prints what the tables show, for scripts.
+#[test]
+fn json_output_for_scripts() {
+    let world = installed_demo();
+    let parse = |args: &[&str]| -> serde_json::Value {
+        let run = world.ok(args);
+        serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {run}"))
+    };
+
+    let list = parse(&["list", "--json"]);
+    assert_eq!(list[0]["name"], "demo");
+    assert_eq!(list[0]["version"], "1.0");
+    assert_eq!(list[0]["source"], "local");
+    assert_eq!(list[0]["held"], false);
+    assert_eq!(list[0]["dependency"], false);
+    assert!(list[0]["updated"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(parse(&["list", "nothing", "--json"]), json!([]));
+
+    assert_eq!(parse(&["status", "--local", "--json"]), json!([]));
+    let mut manifest = demo_app(&world, "2.0");
+    manifest["checkver"] = json!({ "github": "https://github.com/example/demo" });
+    world.manifest("local", "demo", &manifest);
+    let status = parse(&["status", "--local", "--json"]);
+    assert_eq!(
+        status,
+        json!([{
+            "name": "demo",
+            "installed": "1.0",
+            "latest": "2.0",
+            "outdated": true,
+            "missing_dependencies": [],
+            "held": false,
+            "release_notes": "https://github.com/example/demo/releases",
+        }])
+    );
+
+    let info = parse(&["info", "demo", "--json"]);
+    assert_eq!(info["name"], "demo");
+    assert_eq!(info["version"], "2.0");
+    assert_eq!(info["installed"]["version"], "1.0");
+    assert!(
+        info["binaries"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("demo")),
+        "{info}"
+    );
+    assert_eq!(info["downloads"].as_array().unwrap().len(), 1);
+
+    let search = parse(&["search", "dem", "--json"]);
+    assert_eq!(search[0]["name"], "demo");
+    assert_eq!(search[0]["version"], "2.0");
+    assert_eq!(search[0]["bucket"], "local");
+    assert_eq!(search[0]["bucket_added"], true);
+
+    let which = parse(&["which", "demo", "--json"]);
+    assert_eq!(which["command"], "demo");
+    assert!(
+        which["path"].as_str().unwrap().contains(r"apps\demo"),
+        "{which}"
+    );
+    assert!(which["shim"].as_str().unwrap().contains("shims"), "{which}");
+}
+
 #[test]
 fn status_links_to_the_release_notes() {
     let world = installed_demo();

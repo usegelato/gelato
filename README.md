@@ -14,6 +14,9 @@ It also fixes a few things that bug Scoop users:
   Your settings in `persist` stay unless you pass `--purge`.
 - Every download is checked against the hash in its manifest. Apps from buckets outside
   Scoop's known list show you their install scripts and ask before running them.
+- No telemetry. Gelato only contacts your buckets, the download addresses in manifests, and
+  GitHub's API: for its own updates, to find apps in known buckets you haven't added, and to
+  see how old a manifest is when a download fails its hash check.
 
 ## Install
 
@@ -48,7 +51,8 @@ gelato update                     # update Gelato and your buckets
 gelato update *                   # update all apps
 gelato hold git                   # keep git at its current version
 gelato rollback git               # go back to the version before the last update (and hold it)
-gelato status                     # see what's outdated
+gelato status                     # see what's outdated, with links to the release notes
+gelato status --json              # list, info, search and which also print JSON, for scripts
 gelato uninstall ripgrep --purge  # remove an app and its settings
 gelato export > apps.json         # save your setup...
 gelato import apps.json           # ...and restore it on another machine
