@@ -19,8 +19,12 @@ param(
     [int] $SlowRuns = 5,
     # How far behind the Main bucket (and so the apps) are before each `update *`.
     [int] $BehindDays = 30,
+    # A gelato.exe to benchmark instead of the latest release (its `setup` puts it in place).
+    [string] $GelatoBuild = '',
+    # What -GelatoBuild was built from, for bench.json.
+    [string] $GelatoRef = '',
     # Internal: hyperfine's --prepare calls the script back with these to reset a tool's root.
-    [ValidateSet('', 'clean', 'installed', 'outdated')] [string] $Prepare = '',
+    [ValidateSet('', 'clean', 'installed', 'outdated', 'nocache')] [string] $Prepare = '',
     [ValidateSet('', 'scoop', 'gelato')] [string] $Tool = '',
     # Only rebuild bench.json from the hyperfine files in -Out (safe to run anywhere).
     [switch] $Summarize
@@ -175,6 +179,12 @@ function Reset-Tool([string] $Name, [string] $State) {
         & (Get-ToolExe $Name) uninstall @installed *>> $prepareLog
         "exit $LASTEXITCODE" | Add-Content $prepareLog
     }
+    if ($State -eq 'nocache') {
+        # A cold download: nothing cached, and no bucket refresh first.
+        if (Test-Path $env:SCOOP_CACHE) { Remove-Item -Recurse -Force (Join-Path $env:SCOOP_CACHE '*') }
+        Set-LastUpdate (Get-Date)
+        return
+    }
     Copy-Folder (Join-Path $work "$Name-cache") $env:SCOOP_CACHE
     if ($State -eq 'installed') {
         $missing = @($Apps | Where-Object { $_ -notin $installed })
@@ -216,7 +226,17 @@ $benchmarks = @(
     @{ name = 'install'; args = "install $appList"; runs = $SlowRuns; prepare = 'clean' }
     @{ name = 'uninstall'; args = "uninstall $appList"; runs = $SlowRuns; prepare = 'installed' }
     @{ name = 'update'; args = 'update *'; runs = $SlowRuns; prepare = 'outdated' }
+    # Over the network: varies with the servers more than anything else timed here.
+    @{ name = 'download'; args = "download $appList"; runs = $SlowRuns; prepare = 'nocache' }
 )
+
+# Every app's download is in the cache (gelato's `download` adds dependencies' too).
+function Assert-Downloaded([string] $Name) {
+    $files = @(Get-ChildItem $env:SCOOP_CACHE -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike '*.download' -and $_.Name -notlike '*.aria2' })
+    $missing = @($Apps | Where-Object { $app = $_; -not ($files | Where-Object Name -like "$app#*") })
+    if ($missing) { throw "$Name download didn't fetch: $($missing -join ', ')" }
+}
 
 # Wall-clock statistics from one hyperfine JSON file: schema 2 (hyperfine 2) keeps them under
 # summary.time_wall_clock, older versions at the top of each result.
@@ -239,10 +259,15 @@ function Get-Stat([string] $File) {
 # Writes bench.json, the run's details ($Meta) and every command's times, and the job summary.
 function Write-Summary($Meta) {
     $results = foreach ($bench in $benchmarks) {
+        # Results from before a benchmark existed (with -Summarize) just leave it out.
+        if (-not (Test-Path (Join-Path $Out "$($bench.name)-gelato.json"))) { continue }
         $row = [ordered]@{ name = $bench.name; command = $bench.args }
         foreach ($name in $tools) {
             $row[$name] = Get-Stat (Join-Path $Out "$($bench.name)-$name.json")
         }
+        # Scoop with aria2 installed, which it then downloads with (download only).
+        $aria2 = Join-Path $Out "$($bench.name)-scoop-aria2.json"
+        if (Test-Path $aria2) { $row.scoopAria2 = Get-Stat $aria2 }
         [pscustomobject]$row
     }
     $Meta.results = @($results)
@@ -296,6 +321,11 @@ Write-Host '::endgroup::'
 Write-Host '::group::Install Gelato'
 Use-Tool gelato
 & ([scriptblock]::Create((Invoke-RestMethod https://raw.githubusercontent.com/usegelato/gelato/main/install.ps1)))
+if ($GelatoBuild) {
+    Write-Host "Replacing the release with $GelatoBuild ($GelatoRef)"
+    & $GelatoBuild setup
+    if ($LASTEXITCODE -ne 0) { throw "$GelatoBuild setup failed ($LASTEXITCODE)" }
+}
 Write-Host '::endgroup::'
 
 # Both keep `last_update` in Scoop's config; a fresh one stops either refreshing mid-benchmark.
@@ -346,6 +376,7 @@ function Assert-After([string] $Name, [string] $Bench) {
         'install' { Assert-State $Name 'installed' }
         'uninstall' { Assert-State $Name 'clean' }
         'update' { Assert-Updated $Name }
+        'download' { Assert-Downloaded $Name }
     }
 }
 
@@ -401,6 +432,52 @@ foreach ($bench in $benchmarks) {
     }
 }
 
+# Scoop downloads with aria2 once it's installed (several connections per file, several files at
+# once): the reference for what gelato's downloads could reach. Installed last, so nothing above
+# used it.
+Write-Host '::group::scoop download with aria2'
+Use-Tool scoop
+Invoke-Tool scoop @('install', 'aria2')
+$command = "$(Get-BenchCommand scoop) download $appList"
+Reset-Tool scoop 'nocache'
+$exe, $arguments = $command -split ' '
+Invoke-WithoutPwshModules { & $exe @arguments }
+if ($LASTEXITCODE -ne 0) { throw "$command failed ($LASTEXITCODE)" }
+Assert-Downloaded scoop
+$outFile = Join-Path $Out 'download-scoop-aria2.log'
+Invoke-WithoutPwshModules {
+    hyperfine -N --runs $SlowRuns --export-json (Join-Path $Out 'download-scoop-aria2.json') `
+        --command-name "scoop+aria2 download $appList" --output (ConvertTo-Slash $outFile) `
+        --prepare ("pwsh -NoProfile -File $(ConvertTo-Slash $PSCommandPath) -Prepare nocache " +
+            "-Tool scoop -Apps $($Apps -join ',')") `
+        $command
+}
+if ($LASTEXITCODE -ne 0) { throw 'hyperfine failed for scoop+aria2 download' }
+Assert-Downloaded scoop
+Write-Host '::endgroup::'
+
+# Where the time goes: one untimed install from cache and one cold download per tool, every line
+# of output stamped with the seconds since the start. Gelato's --verbose adds each step's time.
+function Write-Breakdown([string] $Name, [string] $What, [string[]] $Arguments) {
+    $log = Join-Path $Out "breakdown-$Name-$What.log"
+    Write-Host "::group::Breakdown: $Name $($Arguments -join ' ')"
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-WithoutPwshModules {
+        & (Get-ToolExe $Name) @Arguments 2>&1 | ForEach-Object {
+            '[{0,7:N2}s] {1}' -f $clock.Elapsed.TotalSeconds, $_
+        } | Tee-Object -FilePath $log
+    }
+    '[{0,7:N2}s] exit {1}' -f $clock.Elapsed.TotalSeconds, $LASTEXITCODE | Tee-Object -FilePath $log -Append
+    Write-Host '::endgroup::'
+}
+foreach ($name in $tools) {
+    $verbose = if ($name -eq 'gelato') { @('--verbose') } else { @() }
+    Reset-Tool $name 'clean'
+    Write-Breakdown $name 'install' (@('install') + $Apps + $verbose)
+    Reset-Tool $name 'nocache'
+    Write-Breakdown $name 'download' (@('download') + $Apps + $verbose)
+}
+
 # Each timed Scoop command starts Windows PowerShell; this is how long that alone takes, so the
 # website can say how much of Scoop's time it is (an open PowerShell runs scoop in-process).
 Write-Host '::group::Windows PowerShell start-up'
@@ -436,6 +513,7 @@ Write-Summary ([ordered]@{
             memoryGb = [math]::Round($computer.TotalPhysicalMemory / 1GB)
         }
         versions = $versions
+        gelatoBuild = if ($GelatoBuild) { $GelatoRef } else { $null }
         apps = $Apps
         update = [ordered]@{
             behindDays = $BehindDays
