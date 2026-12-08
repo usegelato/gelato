@@ -64,9 +64,15 @@ Gelato reads Scoop's config file, `~\.config\scoop\config.json`. Change it with
 and `default_architecture`. The `SCOOP`, `SCOOP_CACHE` and `SCOOP_GH_TOKEN` (or
 `GITHUB_TOKEN`) environment variables work as they do in Scoop.
 
-Two settings are Gelato's own:
+These settings are Gelato's own:
 
 ```powershell
+# Update your apps in the background, daily or weekly (a Scheduled Task; no admin rights).
+# Held apps stay as they are. `off` removes the task.
+gelato config auto_update daily
+# Before `install`, Gelato updates itself and the buckets if that was over 3 hours ago.
+# Change the hours, or turn it off (`gelato update` still does it by hand).
+gelato config auto_refresh false
 # Run install scripts from these buckets without asking (as for Scoop's own buckets)
 gelato config trusted_buckets my-bucket,work
 # Update Gelato from a fork or mirror (a GitHub "latest release" API URL)

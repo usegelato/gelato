@@ -12,7 +12,6 @@
 //! failure after the swap puts the old version back.
 
 use std::collections::BTreeSet;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -378,7 +377,7 @@ fn approve_scripts(
         found.name
     ));
     ensure!(
-        std::io::stdin().is_terminal(),
+        output::can_ask(),
         "refusing to run unreviewed scripts without a terminal to ask on"
     );
     ensure!(
@@ -743,7 +742,7 @@ fn purge_leftovers(layout: &Layout, app: &Installed, arch: Arch, yes: bool) -> R
     }
     let remove = if yes {
         true
-    } else if std::io::stdin().is_terminal() {
+    } else if output::can_ask() {
         output::confirm("Remove these?")?
     } else {
         output::info("Run with --purge --yes to remove them non-interactively");

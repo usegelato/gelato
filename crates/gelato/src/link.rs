@@ -418,6 +418,33 @@ pub fn refresh_shims(layout: &Layout, launcher: &Path) -> Result<usize> {
     Ok(refreshed)
 }
 
+/// Writes `exe` (and the `.shim` next to it) to run `target` with `args` without a console
+/// window: a copy of the launcher marked as a GUI program, which starts console programs
+/// without one. For gelato's scheduled updates; it lives outside the shims folder, so
+/// [`refresh_shims`] doesn't make it a console program again.
+pub fn write_hidden_launcher(exe: &Path, target: &Path, args: &str) -> Result<()> {
+    let mut launcher = std::fs::read(shim_exe()?)?;
+    set_gui_subsystem(&mut launcher);
+    if let Some(dir) = exe.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A launcher that just ran, or that a virus scanner is reading, can't be overwritten but
+    // can be renamed aside.
+    let aside = PathBuf::from(format!("{}.old", exe.display()));
+    let _ = std::fs::remove_file(&aside);
+    let unchanged = std::fs::read(exe).is_ok_and(|current| current == launcher);
+    if !unchanged && std::fs::write(exe, &launcher).is_err() {
+        std::fs::rename(exe, &aside)
+            .and_then(|()| std::fs::write(exe, &launcher))
+            .with_context(|| format!("can't write {}", exe.display()))?;
+    }
+    std::fs::write(
+        exe.with_extension("shim"),
+        format!("path = \"{}\"\r\nargs = {args}\r\n", target.display()),
+    )?;
+    Ok(())
+}
+
 /// Creates a shim in Scoop's formats, making sure the shims folder is on PATH.
 pub fn create_shim(layout: &Layout, name: &str, target: &Path, args: Option<&str>) -> Result<()> {
     let shims = layout.shims();

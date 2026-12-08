@@ -42,6 +42,20 @@ pub fn set_verbosity(quiet: bool, verbose: bool) {
     VERBOSITY.store(level, Ordering::Relaxed);
 }
 
+static UNATTENDED: AtomicBool = AtomicBool::new(false);
+
+/// Marks a run nobody watches (a scheduled update): its console is hidden, so nothing may ask.
+pub fn set_unattended() {
+    UNATTENDED.store(true, Ordering::Relaxed);
+}
+
+/// Whether gelato may ask the user a question: someone is at a terminal.
+#[must_use]
+pub fn can_ask() -> bool {
+    use std::io::IsTerminal;
+    !UNATTENDED.load(Ordering::Relaxed) && std::io::stdin().is_terminal()
+}
+
 #[must_use]
 pub fn quiet() -> bool {
     VERBOSITY.load(Ordering::Relaxed) == QUIET

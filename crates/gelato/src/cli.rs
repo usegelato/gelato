@@ -179,6 +179,9 @@ pub enum Command {
         /// Skip hash validation (use with caution!)
         #[arg(short, long = "skip-hash-check")]
         skip_hash_check: bool,
+        /// Run by the `auto_update` task: refresh first, never ask anything
+        #[arg(long, hide = true)]
+        scheduled: bool,
     },
 
     /// Show the path of a command

@@ -21,6 +21,7 @@ mod lookup;
 mod manifest;
 mod mismatch;
 mod output;
+mod schedule;
 mod script;
 mod selfupdate;
 mod sys;

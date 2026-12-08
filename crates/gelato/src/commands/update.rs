@@ -15,13 +15,26 @@ use crate::version;
 /// Buckets older than this get fetched before `install`, as in Scoop.
 const STALE_AFTER: jiff::SignedDuration = jiff::SignedDuration::from_hours(3);
 
-/// `update`: gelato and the buckets without arguments, else the named (or all) apps.
-pub fn run(ctx: &Ctx, apps: &[String], all: bool, force: bool, options: Options) -> Result<()> {
+/// `update`: gelato and the buckets without arguments, else the named (or all) apps. A
+/// `scheduled` run (the `auto_update` task) always updates gelato and the buckets first.
+pub fn run(
+    ctx: &Ctx,
+    apps: &[String],
+    all: bool,
+    force: bool,
+    scheduled: bool,
+    options: Options,
+) -> Result<()> {
     let _lock = ctx.layout.lock()?;
     if apps.is_empty() && !all {
         return update_self_and_buckets(ctx, true);
     }
-    auto_update(ctx, false)?;
+    if scheduled {
+        output::set_unattended();
+        update_self_and_buckets(ctx, false)?;
+    } else {
+        auto_update(ctx, false)?;
+    }
 
     let mut planner = install::Planner::new(ctx, options);
     let mut cache = lookup::Cache::new(ctx);
@@ -218,16 +231,46 @@ pub fn update_self_and_buckets(ctx: &Ctx, warn_on_self_update_error: bool) -> Re
     buckets_result
 }
 
-/// Scoop updates itself and its buckets before installing when it last did so over 3 hours ago.
+/// The `auto_refresh` setting: how long after the last update `install` and friends update
+/// gelato and the buckets first. Hours (3 when unset, as in Scoop), or `false`/`never` for never.
+pub fn refresh_after(value: Option<&serde_json::Value>) -> Result<Option<jiff::SignedDuration>> {
+    use serde_json::Value;
+    let hours = match value {
+        None | Some(Value::Bool(true)) => return Ok(Some(STALE_AFTER)),
+        Some(Value::Bool(false)) => return Ok(None),
+        Some(Value::String(s))
+            if ["never", "off", "false"].contains(&s.to_ascii_lowercase().as_str()) =>
+        {
+            return Ok(None);
+        }
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => return Ok(Some(STALE_AFTER)),
+        Some(Value::String(s)) => s.trim().parse::<u32>().ok(),
+        Some(Value::Number(n)) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+        Some(_) => None,
+    }
+    .context("auto_refresh is a number of hours, or `false` to never refresh by itself")?;
+    Ok(Some(jiff::SignedDuration::from_hours(i64::from(hours))))
+}
+
+/// Scoop updates itself and its buckets before installing when it last did so over 3 hours ago;
+/// the `auto_refresh` setting changes the hours or turns it off.
 pub fn auto_update(ctx: &Ctx, skip: bool) -> Result<()> {
     if skip {
         return Ok(());
     }
+    let after = match refresh_after(ctx.config.get("auto_refresh")) {
+        Ok(Some(after)) => after,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            output::warn(format!("{err:#}; using {} hours", STALE_AFTER.as_hours()));
+            STALE_AFTER
+        }
+    };
     let last = ctx
         .config
         .get_str("last_update")
         .and_then(|s| s.parse::<jiff::Timestamp>().ok());
-    let stale = last.is_none_or(|t| jiff::Timestamp::now().duration_since(t) > STALE_AFTER);
+    let stale = last.is_none_or(|t| jiff::Timestamp::now().duration_since(t) > after);
     if !stale {
         return Ok(());
     }

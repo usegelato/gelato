@@ -33,7 +33,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Cat { app } => query::cat(&ctx, &app),
         Command::Checkup => checkup::run(&ctx),
         Command::Cleanup { apps, all, cache } => cleanup::run(&ctx, &apps, all, cache),
-        Command::Config { name, value } => config::run(name.as_deref(), value),
+        Command::Config { name, value } => config::run(&ctx, name.as_deref(), value),
         Command::Depends { app } => query::depends(&ctx, &app),
         Command::Download { apps, force, fetch } => install::download(&ctx, &apps, force, &fetch),
         Command::Export { config } => export::export(&ctx, config),
@@ -63,6 +63,7 @@ pub fn run(cli: Cli) -> Result<()> {
             independent,
             no_cache,
             skip_hash_check,
+            scheduled,
         } => {
             let options = crate::install::Options {
                 use_cache: !no_cache,
@@ -70,7 +71,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 independent,
                 arch: None,
             };
-            update::run(&ctx, &apps, all, force, options)
+            update::run(&ctx, &apps, all, force, scheduled, options)
         }
         Command::Which { command } => query::which(&ctx, &command),
     }

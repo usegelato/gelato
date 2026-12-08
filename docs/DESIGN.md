@@ -156,7 +156,17 @@ Output follows uv:
 ## Self-update and releases
 
 `gelato update` without arguments updates gelato and the buckets; `install` does the same
-first when the last update is over 3 hours old, as Scoop does. Gelato updates itself from the
+first when the last update is over 3 hours old, as Scoop does (`auto_refresh` sets the hours or
+turns it off).
+
+`gelato config auto_update daily` (or `weekly`) registers a per-user Scheduled Task, created
+from an XML definition with `schtasks` (no elevation): at noon, or at the next logon when that
+was missed, it runs `update --all --scheduled`, which refreshes first whatever `auto_refresh`
+says and never asks (scripts that need approval fail for that app). The task starts
+`apps\gelato\auto-update.exe`, a copy of the shim launcher marked as a GUI program pointing at
+gelato.exe; a GUI-subsystem launcher starts its target with `CREATE_NO_WINDOW`, so no console
+window opens. It lives outside `shims`, so refreshing the shims doesn't turn it back into a
+console program. `off` deletes the task and the launcher. Gelato updates itself from the
 [usegelato/gelato](https://github.com/usegelato/gelato) GitHub releases, verifying the asset's
 SHA-256 digest from the release API (no release yet is not an error). The running exe is
 renamed aside (Windows allows that) and replaced; the leftover is removed on the next run.
@@ -197,6 +207,7 @@ Everything gelato writes can be redirected, which the end-to-end tests use:
 | `APPDATA` | Start menu shortcuts |
 | `GELATO_TEST_ENV_KEY` | user environment: `HKCU\<key>` instead of `HKCU\Environment` |
 | `GELATO_TEST_GITHUB_API` | GitHub's API (known-bucket listings) |
+| `GELATO_TEST_SCHTASKS` | the program run instead of `schtasks.exe` |
 
 ## Bucket survey
 

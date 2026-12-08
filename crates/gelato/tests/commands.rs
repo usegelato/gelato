@@ -193,6 +193,115 @@ fn config_reads_writes_and_removes() {
 }
 
 #[test]
+fn auto_refresh_sets_when_install_updates_first() {
+    let world = World::new();
+    world.manifest("local", "demo", &demo_app(&world, "1.0"));
+    world.set_config("last_update", json!("2020-01-01T00:00:00Z"));
+    world.ok(&["config", "auto_refresh", "false"]);
+    world.ok(&["install", "demo"]);
+    assert_eq!(world.server.hits("/release.json"), 0, "no refresh");
+
+    let run = world.fails(&["config", "auto_refresh", "soon"]);
+    assert!(run.stderr.contains("number of hours"), "{run}");
+    world.ok(&["config", "auto_refresh", "48"]);
+    world.ok(&["uninstall", "demo"]);
+    world.ok(&["install", "demo"]);
+    assert_eq!(
+        world.server.hits("/release.json"),
+        1,
+        "stale after 48 hours"
+    );
+    world.ok(&["uninstall", "demo"]);
+    world.ok(&["install", "demo"]);
+    assert_eq!(world.server.hits("/release.json"), 1, "fresh now");
+}
+
+/// `auto_update` registers a task (here with a stand-in for schtasks.exe) that runs a hidden
+/// launcher, which updates every app that isn't held.
+#[test]
+fn auto_update_schedules_updates_of_all_apps() {
+    let world = installed_demo();
+    let fake = world.dir.path().join("schtasks.cmd");
+    let log = world.dir.path().join("schtasks.log");
+    let xml = world.dir.path().join("task.xml");
+    std::fs::write(
+        &fake,
+        format!(
+            "@echo %* >> \"{}\"\r\n@if /i \"%1\"==\"/Create\" copy /y \"%~5\" \"{}\" >nul\r\n",
+            log.display(),
+            xml.display()
+        ),
+    )
+    .unwrap();
+    common::ensure_shim_launcher();
+    let gelato = |args: &[&str]| {
+        common::Run::from(
+            world
+                .command(std::path::Path::new(env!("CARGO_BIN_EXE_gelato")), args)
+                .env("GELATO_TEST_SCHTASKS", &fake)
+                .output()
+                .unwrap(),
+        )
+    };
+
+    let run = gelato(&["config", "auto_update", "daily"]);
+    assert!(run.success, "{run}");
+    assert!(run.stderr.contains("every day"), "{run}");
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("/Create /TN \"gelato auto-update\"")
+    );
+    let bytes = std::fs::read(&xml).unwrap();
+    let units: Vec<u16> = bytes[2..]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let task = String::from_utf16(&units).unwrap();
+    let launcher = world.apps().join(r"gelato\auto-update.exe");
+    assert!(task.contains(&launcher.display().to_string()), "{task}");
+    assert!(task.contains("<DaysInterval>1</DaysInterval>"), "{task}");
+    assert_eq!(world.config()["auto_update"], "daily");
+    let shim = std::fs::read_to_string(launcher.with_extension("shim")).unwrap();
+    assert!(shim.contains("update --all --scheduled"), "{shim}");
+    assert!(!gelato(&["config", "auto_update", "hourly"]).success);
+
+    // What the task runs: gelato and the buckets are refreshed even with `auto_refresh` off,
+    // then every app is updated.
+    world.ok(&["config", "auto_refresh", "false"]);
+    world.manifest("local", "demo", &demo_app(&world, "2.0"));
+    let hits = world.server.hits("/release.json");
+    let status = world.command(&launcher, &[]).status().unwrap();
+    assert!(status.success());
+    assert_eq!(run_cmd(&world.shims().join("demo.cmd")), "demo 2.0 x");
+    assert_eq!(world.server.hits("/release.json"), hits + 1);
+
+    let run = gelato(&["config", "auto_update", "weekly"]);
+    assert!(run.success, "{run}");
+    let weekly: Vec<u16> = std::fs::read(&xml).unwrap()[2..]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert!(
+        String::from_utf16(&weekly)
+            .unwrap()
+            .contains("<DaysInterval>7</DaysInterval>")
+    );
+    let run = gelato(&["config", "auto_update", "off"]);
+    assert!(run.success, "{run}");
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("/Delete /TN \"gelato auto-update\"")
+    );
+    assert!(!launcher.exists());
+    assert!(world.config().get("auto_update").is_none());
+    assert!(gelato(&["config", "auto_update", "daily"]).success);
+    assert!(gelato(&["config", "rm", "auto_update"]).success);
+    assert!(!launcher.exists());
+}
+
+#[test]
 fn cache_show_and_rm() {
     let world = World::new();
     world.manifest("local", "demo", &demo_app(&world, "1.0"));
