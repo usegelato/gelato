@@ -26,6 +26,7 @@ mod script;
 mod selfupdate;
 mod sys;
 mod version;
+mod writer;
 
 use std::process::ExitCode;
 

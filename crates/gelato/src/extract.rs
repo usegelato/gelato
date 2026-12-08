@@ -424,42 +424,106 @@ fn copy_buffered(
     }
 }
 
+/// Extracts a 7z archive: its blocks (solid runs of files) decode in parallel when there are
+/// several, and the files are written on worker threads (see [`crate::writer`]).
 fn un7z(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
-    let mut reader = open_7z(archive)?;
-    let total = reader.archive().files.len() as u64;
-    let mut done = 0;
-    let mut failure = None;
-    let mut created_dirs = std::collections::HashSet::new();
-    let mut buf = vec![0u8; IO_BUF_SIZE];
-    reader.for_each_entries(|entry, data| {
-        progress(done, total);
-        done += 1;
-        let result = safe_join(dest, entry.name()).and_then(|path| {
-            if entry.is_directory() {
-                if created_dirs.insert(path.clone()) {
-                    std::fs::create_dir_all(&path)?;
+    let (reader, start) = open_7z_at(archive)?;
+    let meta = reader.archive();
+    let files = &meta.files;
+
+    // Where each entry goes; `None` for one a later entry of the same name replaces (as
+    // extracting in order would), so no two threads write one file.
+    let mut targets: Vec<Option<PathBuf>> = Vec::with_capacity(files.len());
+    let mut last = std::collections::HashMap::new();
+    for (i, entry) in files.iter().enumerate() {
+        let path = safe_join(dest, entry.name())?;
+        if let Some(earlier) = last.insert(entry.name().replace('\\', "/").to_lowercase(), i) {
+            targets[earlier] = None;
+        }
+        targets.push((!entry.is_anti_item()).then_some(path));
+    }
+    // Every folder up front, once, so the writers only create files.
+    let mut dirs = std::collections::BTreeSet::new();
+    for (entry, target) in files.iter().zip(&targets) {
+        let Some(path) = target else { continue };
+        if entry.is_directory() {
+            dirs.insert(path.clone());
+        } else if let Some(parent) = path.parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    std::fs::create_dir_all(dest)?;
+    for dir in &dirs {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let total = files.len() as u64;
+    let blocks = meta.blocks.len();
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let decoders = blocks.clamp(1, (cores / 2).clamp(1, 4));
+    // One block may decode on several threads (multi-threaded LZMA2); several share the cores.
+    let codec_threads = u32::try_from(if decoders == 1 { cores } else { 1 }).unwrap_or(1);
+    let next_block = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let password = sevenz_rust2::Password::empty();
+
+    crate::writer::with_writers(|writers| {
+        let decode = |report: &dyn Fn()| -> Result<()> {
+            let mut source = Offset::new(
+                BufReader::with_capacity(IO_BUF_SIZE, File::open(archive)?),
+                start,
+            )?;
+            loop {
+                let block = next_block.fetch_add(1, Ordering::Relaxed);
+                if block >= blocks || failed.load(Ordering::Relaxed) {
+                    return Ok(());
                 }
-            } else {
-                if let Some(parent) = path.parent()
-                    && created_dirs.insert(parent.to_path_buf())
-                {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut file = File::create(&path)
-                    .with_context(|| format!("can't create {}", path.display()))?;
-                copy_buffered(data, &mut file, &mut buf)?;
+                let first = meta.stream_map.block_first_file_index[block];
+                let mut index = first;
+                let mut failure = None;
+                sevenz_rust2::BlockDecoder::new(codec_threads, block, meta, &password, &mut source)
+                    .for_each_entries(&mut |entry, data| {
+                        let target = &targets[index];
+                        index += 1;
+                        report();
+                        let Some(path) = target else { return Ok(true) };
+                        if entry.is_directory() {
+                            return Ok(true);
+                        }
+                        match writers.write_from(path.clone(), entry.size(), data) {
+                            Ok(()) => Ok(!failed.load(Ordering::Relaxed)),
+                            Err(err) => {
+                                failure = Some(err);
+                                Ok(false)
+                            }
+                        }
+                    })
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_| failure.map_or(Ok(()), Err))
+                    .inspect_err(|_| failed.store(true, Ordering::Relaxed))?;
             }
-            Ok(())
-        });
-        match result {
-            Ok(()) => Ok(true),
-            Err(err) => {
-                failure = Some(err);
-                Ok(false)
+        };
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (1..decoders)
+                .map(|_| scope.spawn(|| decode(&|| {})))
+                .collect();
+            let mine = decode(&|| progress(writers.written(), total));
+            others
+                .into_iter()
+                .map(|t| t.join().expect("7z thread panicked"))
+                .fold(mine, Result::and)
+        })?;
+        // Empty files, which belong to no block.
+        for (i, entry) in files.iter().enumerate() {
+            if meta.stream_map.file_block_index[i].is_none()
+                && !entry.is_directory()
+                && let Some(path) = &targets[i]
+            {
+                writers.write(path.clone(), Vec::new())?;
             }
         }
-    })?;
-    failure.map_or(Ok(()), Err)
+        writers.check()
+    })
 }
 
 const SEVEN_ZIP_SIGNATURE: [u8; 6] = [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C];
@@ -473,6 +537,11 @@ type SevenZipReader = sevenz_rust2::ArchiveReader<Offset<BufReader<File>>>;
 /// `PortableGit-*.7z.exe`). The stub's code contains the signature too, so each candidate
 /// offset is tried until one parses as an archive.
 fn open_7z(archive: &Path) -> Result<SevenZipReader> {
+    open_7z_at(archive).map(|(reader, _)| reader)
+}
+
+/// [`open_7z`], plus where the archive starts in the file.
+fn open_7z_at(archive: &Path) -> Result<(SevenZipReader, u64)> {
     let mut file = File::open(archive)?;
     let mut magic = [0u8; 2];
     let is_sfx = file.read_exact(&mut magic).is_ok() && &magic == b"MZ";
@@ -495,7 +564,7 @@ fn open_7z(archive: &Path) -> Result<SevenZipReader> {
             start,
         )?;
         match sevenz_rust2::ArchiveReader::new(source, sevenz_rust2::Password::empty()) {
-            Ok(reader) => return Ok(reader),
+            Ok(reader) => return Ok((reader, start)),
             Err(err) => last_error = Some(err),
         }
     }

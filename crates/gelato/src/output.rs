@@ -159,7 +159,10 @@ pub fn error(err: &anyhow::Error) {
 }
 
 /// Asks a yes/no question on the terminal; anything but `y` is no. Bars pause meanwhile.
+/// Apps install in parallel: one question at a time.
 pub fn confirm(question: &str) -> std::io::Result<bool> {
+    static ASKING: Mutex<()> = Mutex::new(());
+    let _asking = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
     BARS.suspend(|| {
         eprint!("{question} [y/N] ");
         std::io::stderr().flush()?;

@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -263,47 +264,39 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
         use_cache: options.use_cache,
         check_hash: options.check_hash,
     };
-    let done = download::fetch_with(
+    // Where each task's downloads start in `requests`.
+    let offsets: Vec<usize> = ready
+        .iter()
+        .scan(0, |offset, (_, downloads, _)| {
+            let start = *offset;
+            *offset += downloads.len();
+            Some(start)
+        })
+        .collect();
+    let after = waits_for(&ready.iter().map(|(task, _, _)| task).collect::<Vec<_>>());
+    let succeeded = download::fetch_with(
         ctx.http()?,
         &ctx.layout.cache,
         &requests,
         download_options,
         |stream| {
-            let mut done = Vec::new();
-            let mut offset = 0;
-            for (task, downloads, approved_scripts) in ready {
-                let count = downloads.len();
-                let files: Vec<Result<PathBuf>> =
-                    (offset..offset + count).map(|i| stream.wait(i)).collect();
-                offset += count;
-                let name = task.found.name.clone();
-                let verb = if task.previous.is_some() {
-                    "update"
-                } else {
-                    "install"
-                };
+            let apply_one = |i: usize| {
+                let (task, downloads, approved_scripts) = &ready[i];
+                let files = (offsets[i]..offsets[i] + downloads.len())
+                    .map(|r| stream.wait(r))
+                    .collect::<Result<Vec<_>>>();
                 let applied = files
-                    .into_iter()
-                    .collect::<Result<Vec<_>>>()
-                    .and_then(|files| apply(ctx, &task, &files, options, approved_scripts));
-                match applied {
-                    Ok(()) => done.push(task),
-                    Err(err) => {
-                        // A failed first install leaves an empty folder behind; it holds nothing.
-                        if task.previous.is_none() {
-                            let _ = std::fs::remove_dir(ctx.layout.app(&name));
-                        }
-                        let mismatch = err.downcast_ref::<Mismatch>().is_some();
-                        output::error(&err.context(format!("failed to {verb} '{name}'")));
-                        if mismatch {
-                            output::hint(crate::mismatch::explain(ctx, &task.found));
-                        }
-                    }
-                }
-            }
-            done
+                    .and_then(|files| apply(ctx, task, &files, options, approved_scripts.clone()));
+                report_failure(ctx, task, applied)
+            };
+            run_in_parallel(&after, apply_one)
         },
     );
+    let done: Vec<Task> = ready
+        .into_iter()
+        .zip(succeeded)
+        .filter_map(|((task, _, _), ok)| ok.then_some(task))
+        .collect();
 
     summarize(start.elapsed(), &done);
     for task in &done {
@@ -311,6 +304,138 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
     }
     show_suggestions(ctx, &done);
     Ok(done.len())
+}
+
+/// How many apps install at once. Most of an install waits on the disk or on another program
+/// (PowerShell, an installer), so a few at once overlap well without fighting over the CPU.
+const PARALLEL_INSTALLS: usize = 4;
+
+/// Reports a task that failed; returns whether it succeeded.
+fn report_failure(ctx: &Ctx, task: &Task, applied: Result<()>) -> bool {
+    let Err(err) = applied else {
+        return true;
+    };
+    let name = &task.found.name;
+    // A failed first install leaves an empty folder behind; it holds nothing.
+    if task.previous.is_none() {
+        let _ = std::fs::remove_dir(ctx.layout.app(name));
+    }
+    let verb = if task.previous.is_some() {
+        "update"
+    } else {
+        "install"
+    };
+    let mismatch = err.downcast_ref::<Mismatch>().is_some();
+    output::error(&err.context(format!("failed to {verb} '{name}'")));
+    if mismatch {
+        output::hint(crate::mismatch::explain(ctx, &task.found));
+    }
+    false
+}
+
+/// For each task, the earlier tasks it must wait for: the apps it depends on or whose helper
+/// (7zip, innounp, dark) it uses, when they are installed or updated in the same run. The
+/// planner puts those first, so only earlier tasks count.
+fn waits_for(tasks: &[&Task]) -> Vec<Vec<usize>> {
+    let names: Vec<String> = tasks
+        .iter()
+        .map(|t| t.found.name.to_ascii_lowercase())
+        .collect();
+    tasks
+        .iter()
+        .enumerate()
+        .map(|(i, task)| {
+            let manifest = &task.found.manifest;
+            let needs: Vec<String> = helpers(manifest, task.arch)
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::to_owned)
+                .chain(
+                    manifest
+                        .depends
+                        .iter()
+                        .map(|d| lookup::Query::parse(d).map_or_else(|_| d.clone(), |q| q.name())),
+                )
+                .map(|n| n.to_ascii_lowercase())
+                .collect();
+            (0..i).filter(|&j| needs.contains(&names[j])).collect()
+        })
+        .collect()
+}
+
+/// Runs `job` for each index, up to [`PARALLEL_INSTALLS`] at once, each only once the jobs it
+/// waits for (`after`) have finished. Returns each job's result, in index order.
+fn run_in_parallel(after: &[Vec<usize>], job: impl Fn(usize) -> bool + Sync) -> Vec<bool> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Waiting,
+        Running,
+        Finished(bool),
+    }
+    let count = after.len();
+    let states = Mutex::new(vec![State::Waiting; count]);
+    let changed = Condvar::new();
+    // The next job whose dependencies are done, if any; `None` from the outer `Option` once
+    // nothing is left to start.
+    let next = |states: &mut Vec<State>| -> Option<Option<usize>> {
+        let mut waiting = false;
+        for i in 0..count {
+            if states[i] != State::Waiting {
+                continue;
+            }
+            waiting = true;
+            if after[i]
+                .iter()
+                .all(|&j| matches!(states[j], State::Finished(_)))
+            {
+                states[i] = State::Running;
+                return Some(Some(i));
+            }
+        }
+        waiting.then_some(None)
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..PARALLEL_INSTALLS.min(count) {
+            scope.spawn(|| {
+                loop {
+                    let mut guard = states.lock().unwrap_or_else(PoisonError::into_inner);
+                    let i = loop {
+                        match next(&mut guard) {
+                            Some(Some(i)) => break i,
+                            Some(None) => {
+                                guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                            }
+                            None => return,
+                        }
+                    };
+                    drop(guard);
+                    let ok = job(i);
+                    states.lock().unwrap_or_else(PoisonError::into_inner)[i] = State::Finished(ok);
+                    changed.notify_all();
+                }
+            });
+        }
+    });
+    states
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .into_iter()
+        .map(|s| s == State::Finished(true))
+        .collect()
+}
+
+/// Held while linking or unlinking an app (shims, shortcuts, PATH) and while running a real
+/// installer: apps that install at once must not race over a shim both provide, and Windows
+/// runs one installer at a time.
+static EXCLUSIVE: Mutex<()> = Mutex::new(());
+
+fn exclusive_link(app: &App<'_>) -> Result<()> {
+    let _exclusive = exclusive();
+    app.link()
+}
+
+fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    EXCLUSIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `Installed 2 apps in 1.2s` (and updated, rolled back), then a line per app.
@@ -612,7 +737,7 @@ fn roll_back(ctx: &Ctx, task: &Task, err: anyhow::Error) -> anyhow::Error {
         arch: task.arch,
         dir: &current,
     };
-    let _ = app.unlink();
+    let _ = { let _exclusive = exclusive(); app.unlink() };
     let _ = std::fs::remove_dir_all(&current);
     if let Some(previous) = &task.previous
         && rename_retrying(&layout.app(name).join(BACKUP), &current).is_ok()
@@ -712,7 +837,7 @@ fn integrate(
         hook(activity, "installer", &installer.script, &cx)?;
     }
     activity.step("linking");
-    app.link()?;
+    exclusive_link(&app)?;
     hook(activity, "post_install", &fields.post_install, &cx)?;
     Ok(())
 }
@@ -868,7 +993,10 @@ fn uninstall_hooks_and_unlink(
         hook(activity, "uninstaller", &uninstaller.script, &cx)?;
     }
     activity.step("unlinking");
-    linked.unlink()?;
+    {
+        let _exclusive = exclusive();
+        linked.unlink()?;
+    }
     if cmd == "update" {
         hook(activity, "post_uninstall", &fields.post_uninstall, &cx)?;
     }
@@ -930,7 +1058,7 @@ fn relink(ctx: &Ctx, app: &Installed) {
         arch,
         dir: &app.dir,
     };
-    if let Err(err) = linked.link() {
+    if let Err(err) = exclusive_link(&linked) {
         output::warn(format!("couldn't fully restore '{}': {err:#}", app.name));
     }
 }
@@ -984,6 +1112,7 @@ fn run_installer(
             command.arg(arg);
         }
     }
+    let _exclusive = exclusive();
     let status = script::run_showing_output(&mut command, &format!("{kind} for {}", app.name))
         .with_context(|| format!("can't run {}", program.display()))?;
     ensure!(status.success(), "{} failed ({status})", program.display());

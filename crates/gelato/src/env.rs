@@ -18,6 +18,15 @@ fn key() -> Result<Key> {
         .with_context(|| format!("can't open HKCU\\{name}"))
 }
 
+/// The mutex around every read-change-write of user variables, shared with the `Add-Path`,
+/// `Remove-Path` and `Set-EnvVar` of manifest scripts (`prelude.ps1`): with apps installing in
+/// parallel, two changes to PATH at once would otherwise lose one.
+pub const LOCK: &str = r"Local\gelato-environment";
+
+fn lock() -> Result<crate::sys::NamedLock> {
+    crate::sys::NamedLock::acquire(LOCK)
+}
+
 /// The raw (unexpanded) value of a user variable.
 pub fn get(name: &str) -> Result<Option<String>> {
     let key = key()?;
@@ -27,6 +36,7 @@ pub fn get(name: &str) -> Result<Option<String>> {
 /// Sets a user variable, or removes it when `value` is `None` or empty. Values with `%` are
 /// stored expandable, as Scoop does; an expandable variable stays expandable.
 pub fn set(name: &str, value: Option<&str>) -> Result<()> {
+    let _lock = lock()?;
     let key = key()?;
     match value.filter(|v| !v.is_empty()) {
         None => {
@@ -59,6 +69,7 @@ pub fn announce_changes() {
 /// Puts `dirs` at the front of the user PATH. With `force`, entries already present move to
 /// the front; without, nothing changes if all are present. Returns whether PATH changed.
 pub fn add_path(dirs: &[String], force: bool) -> Result<bool> {
+    let _lock = lock()?;
     let current = get("PATH")?.unwrap_or_default();
     let (present, others) = split_path(&current, dirs);
     if !force && present.len() == dirs.len() {
@@ -79,6 +90,7 @@ pub fn add_path(dirs: &[String], force: bool) -> Result<bool> {
 
 /// Removes `dirs` from the user PATH. Returns whether PATH changed.
 pub fn remove_path(dirs: &[String]) -> Result<bool> {
+    let _lock = lock()?;
     let current = get("PATH")?.unwrap_or_default();
     let (present, others) = split_path(&current, dirs);
     if present.is_empty() {

@@ -297,7 +297,13 @@ function Expand-DarkArchive {
     if ($Removal) { Remove-Item $Path -Force }
 }
 
-# Environment variables (user scope).
+# Environment variables (user scope). Changes hold gelato's environment mutex (env.rs): apps
+# install in parallel, and two read-change-writes of PATH at once would lose one.
+function Use-EnvLock([scriptblock] $Body) {
+    $mutex = [System.Threading.Mutex]::new($false, 'Local\gelato-environment')
+    try { [void] $mutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+    try { . $Body } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
+}
 function Get-EnvVar {
     param([string] $Name, [switch] $Global)
     $key = (Get-Item -Path 'HKCU:').OpenSubKey('Environment')
@@ -315,14 +321,16 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 }
 function Set-EnvVar {
     param([string] $Name, [string] $Value, [switch] $Global)
-    $key = (Get-Item -Path 'HKCU:').OpenSubKey('Environment', $true)
-    if ($null -eq $Value -or $Value -eq '') {
-        if ($key.GetValue($Name)) { $key.DeleteValue($Name) }
-    } else {
-        $kind = if ($Value.Contains('%')) { [Microsoft.Win32.RegistryValueKind]::ExpandString }
-        elseif ($key.GetValue($Name)) { $key.GetValueKind($Name) }
-        else { [Microsoft.Win32.RegistryValueKind]::String }
-        $key.SetValue($Name, $Value, $kind)
+    Use-EnvLock {
+        $key = (Get-Item -Path 'HKCU:').OpenSubKey('Environment', $true)
+        if ($null -eq $Value -or $Value -eq '') {
+            if ($key.GetValue($Name)) { $key.DeleteValue($Name) }
+        } else {
+            $kind = if ($Value.Contains('%')) { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+            elseif ($key.GetValue($Name)) { $key.GetValueKind($Name) }
+            else { [Microsoft.Win32.RegistryValueKind]::String }
+            $key.SetValue($Name, $Value, $kind)
+        }
     }
     Publish-EnvVar
 }
@@ -340,15 +348,20 @@ function Split-PathLikeEnvVar {
 }
 function Add-Path {
     param([string[]] $Path, [string] $TargetEnvVar = 'PATH', [switch] $Global, [switch] $Force, [switch] $Quiet)
-    $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar)
-    if (!$inPath -or $Force) { Set-EnvVar -Name $TargetEnvVar -Value ((@($Path) + $strippedPath) -join ';') }
+    Use-EnvLock {
+        $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar)
+        if (!$inPath -or $Force) { Set-EnvVar -Name $TargetEnvVar -Value ((@($Path) + $strippedPath) -join ';') }
+    }
     $inPath, $strippedPath = Split-PathLikeEnvVar $Path $env:PATH
     if (!$inPath -or $Force) { $env:PATH = (@($Path) + $strippedPath) -join ';' }
 }
 function Remove-Path {
     param([string[]] $Path, [string] $TargetEnvVar = 'PATH', [switch] $Global, [switch] $Quiet, [switch] $PassThru)
-    $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar)
-    if ($inPath) { Set-EnvVar -Name $TargetEnvVar -Value $strippedPath }
+    $inPath = Use-EnvLock {
+        $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar)
+        if ($inPath) { Set-EnvVar -Name $TargetEnvVar -Value $strippedPath }
+        $inPath
+    }
     $inSessionPath, $strippedPath = Split-PathLikeEnvVar $Path $env:PATH
     if ($inSessionPath) { $env:PATH = $strippedPath }
     if ($PassThru) { return $inPath }
