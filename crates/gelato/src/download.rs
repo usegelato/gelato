@@ -168,7 +168,14 @@ fn fetch_one(
     if options.use_cache && path.is_file() {
         match hash {
             Some(expected) if options.check_hash => {
-                if file_digest(&path, algorithm)? == expected.hex {
+                let checking = Instant::now();
+                let digest = file_digest(&path, algorithm)?;
+                output::detail(format_args!(
+                    "{}: {file_name} from the cache, hash checked in {}",
+                    request.app,
+                    output::duration(checking.elapsed())
+                ));
+                if digest == expected.hex {
                     return Ok(Fetched {
                         path,
                         downloaded: false,
@@ -194,6 +201,8 @@ fn fetch_one(
     output::detail(format!("downloading {url}"));
     let bar = output::download_bar(&format!("{} {file_name}", request.app));
     let mut known_total = None;
+    let mut received = 0;
+    let downloading = Instant::now();
     let result = http.download(url, &partial, &request.cookies, algorithm, |total, done| {
         if total != known_total {
             if let Some(total) = total {
@@ -201,9 +210,21 @@ fn fetch_one(
             }
             known_total = total;
         }
+        received = done;
         bar.set_position(done);
     });
     bar.finish_and_clear();
+    if result.is_ok() {
+        let took = downloading.elapsed();
+        #[expect(clippy::cast_precision_loss, reason = "sizes for people to read")]
+        let mb = received as f64 / 1e6;
+        let mb_per_s = mb / took.as_secs_f64().max(1e-3);
+        output::detail(format_args!(
+            "{}: downloaded {file_name}, {mb:.1} MB in {} ({mb_per_s:.1} MB/s)",
+            request.app,
+            output::duration(took)
+        ));
+    }
     let verified = result.and_then(|digest| match hash {
         Some(expected) if options.check_hash => verify(expected, &digest, url),
         _ => Ok(()),
