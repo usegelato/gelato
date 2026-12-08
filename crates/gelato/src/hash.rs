@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
@@ -61,14 +61,37 @@ pub fn hex(bytes: &[u8]) -> String {
         })
 }
 
-/// Checks a computed digest against the expected one.
+/// A download whose digest isn't the expected one.
+#[derive(Debug, Clone)]
+pub struct Mismatch {
+    what: String,
+    expected: String,
+    actual: String,
+}
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "hash check failed for {}\n  expected: {}\n  actual:   {}",
+            self.what, self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+/// Checks a computed digest against the expected one; a difference is a [`Mismatch`].
 pub fn verify(expected: &Hash, actual: &str, what: &str) -> Result<()> {
-    ensure!(
-        expected.hex == actual,
-        "hash check failed for {what}\n  expected: {}\n  actual:   {actual}",
-        expected.hex
-    );
-    Ok(())
+    if expected.hex == actual {
+        return Ok(());
+    }
+    Err(Mismatch {
+        what: what.to_owned(),
+        expected: expected.hex.clone(),
+        actual: actual.to_owned(),
+    }
+    .into())
 }
 
 pub fn file_digest(path: &Path, algorithm: HashAlgorithm) -> Result<String> {

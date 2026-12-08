@@ -1,5 +1,6 @@
 //! The download cache, named like Scoop's (`<app>#<version>#<url-hash><ext>`) so the two
-//! share it. Gelato keeps only downloads of installed versions.
+//! share it. Gelato keeps only downloads of installed versions and of the versions they
+//! replaced (for `rollback`).
 
 use std::path::{Path, PathBuf};
 
@@ -67,16 +68,17 @@ pub fn list(cache: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Deletes an app's cached downloads except those of `keep_version`; returns the bytes freed.
-pub fn prune(cache: &Path, app: &str, keep_version: Option<&str>) -> Result<u64> {
-    prune_from(&list(cache)?, app, keep_version)
+/// Deletes an app's cached downloads except those of the versions in `keep`; returns the bytes
+/// freed.
+pub fn prune(cache: &Path, app: &str, keep: &[&str]) -> Result<u64> {
+    prune_from(&list(cache)?, app, keep)
 }
 
 /// Like [`prune`], using an already-listed cache snapshot to avoid re-scanning `cache` per app.
-pub fn prune_from(entries: &[Entry], app: &str, keep_version: Option<&str>) -> Result<u64> {
+pub fn prune_from(entries: &[Entry], app: &str, keep: &[&str]) -> Result<u64> {
     let mut freed = 0;
     for entry in entries {
-        if entry.app.eq_ignore_ascii_case(app) && Some(entry.version.as_str()) != keep_version {
+        if entry.app.eq_ignore_ascii_case(app) && !keep.contains(&entry.version.as_str()) {
             std::fs::remove_file(&entry.path)?;
             freed += entry.size;
         }

@@ -2,10 +2,12 @@
 #![allow(unsafe_code)]
 
 use std::mem::size_of;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
 };
@@ -80,6 +82,23 @@ pub fn create_shortcut(
     Ok(())
 }
 
+/// Whether two paths name the same file, as two hard links of one file do.
+pub fn same_file(a: &Path, b: &Path) -> Result<bool> {
+    Ok(file_id(a)? == file_id(b)?)
+}
+
+/// The volume and file index that identify a file, whatever name it is opened by.
+fn file_id(path: &Path) -> Result<(u32, u64)> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("can't open {}", path.display()))?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open while `file` lives; `info` is a valid out-parameter.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &raw mut info) }
+        .with_context(|| format!("can't identify {}", path.display()))?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, index))
+}
+
 /// Running processes whose executable lies under `dir`.
 pub fn processes_under(dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
     let prefix = format!("{}\\", dir.display()).to_lowercase();
@@ -149,6 +168,18 @@ mod tests {
             .unwrap();
         let is_admin = String::from_utf8_lossy(&output.stdout).trim() == "True";
         assert_eq!(super::is_elevated(), is_admin);
+    }
+
+    #[test]
+    fn hard_links_are_the_same_file_and_copies_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::hard_link(&file, dir.path().join("link.txt")).unwrap();
+        std::fs::copy(&file, dir.path().join("copy.txt")).unwrap();
+        assert!(super::same_file(&file, &dir.path().join("link.txt")).unwrap());
+        assert!(!super::same_file(&file, &dir.path().join("copy.txt")).unwrap());
+        assert!(super::same_file(&file, &dir.path().join("missing.txt")).is_err());
     }
 
     #[test]

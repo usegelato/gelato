@@ -12,7 +12,6 @@
 //! failure after the swap puts the old version back.
 
 use std::collections::BTreeSet;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -22,7 +21,11 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::ctx::Ctx;
 use crate::download::{self, Request};
 use crate::extract::{self, Helper};
-use crate::installed::{INFO_FILE, InstallInfo, Installed, MANIFEST_FILE, write_json};
+use crate::hash::Mismatch;
+use crate::installed::{
+    INFO_FILE, InstallInfo, Installed, MANIFEST_FILE, PREVIOUS_FILE, Previous, read_previous,
+    write_json,
+};
 use crate::layout::{BACKUP, Layout, STAGING};
 use crate::link::{self, App};
 use crate::lookup::{self, Found};
@@ -44,6 +47,8 @@ pub struct Task {
     pub found: Found,
     pub arch: Arch,
     pub previous: Option<Installed>,
+    /// Planned only because another planned app needs it.
+    pub dependency: bool,
 }
 
 impl Task {
@@ -57,7 +62,18 @@ pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<V
     let mut planner = Planner::new(ctx, options);
     for query in queries {
         let found = lookup::find(ctx, query)?;
-        if let Some(installed) = Installed::read(&ctx.layout, &found.name)? {
+        if let Some(mut installed) = Installed::read(&ctx.layout, &found.name)? {
+            if installed.info.dependency {
+                // Asked for by name: it stays when the apps that needed it go.
+                installed.info.dependency = false;
+                installed.save_info()?;
+                output::info(format!(
+                    "'{}' {} was installed as a dependency; it now stays until you uninstall it",
+                    installed.name,
+                    installed.version()
+                ));
+                continue;
+            }
             output::warn(format!(
                 "'{}' ({}) is already installed; use `gelato update {}` to update it",
                 installed.name,
@@ -66,7 +82,7 @@ pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<V
             ));
             continue;
         }
-        planner.add(found, None)?;
+        planner.add(found, None, false)?;
     }
     Ok(planner.tasks)
 }
@@ -94,7 +110,7 @@ impl<'a> Planner<'a> {
     /// Plans an update of an installed app (plus any dependencies it now lacks). On error, the
     /// dependencies planned before it stay planned.
     pub fn update(&mut self, previous: Installed, found: Found) -> Result<()> {
-        self.add(found, Some(previous))
+        self.add(found, Some(previous), false)
     }
 
     #[must_use]
@@ -102,7 +118,7 @@ impl<'a> Planner<'a> {
         self.tasks
     }
 
-    fn add(&mut self, found: Found, previous: Option<Installed>) -> Result<()> {
+    fn add(&mut self, found: Found, previous: Option<Installed>, dependency: bool) -> Result<()> {
         let key = found.name.to_ascii_lowercase();
         if self
             .tasks
@@ -137,6 +153,7 @@ impl<'a> Planner<'a> {
             found,
             arch,
             previous,
+            dependency,
         });
         Ok(())
     }
@@ -145,15 +162,51 @@ impl<'a> Planner<'a> {
         for dependency in dependencies(&self.ctx.layout, manifest, arch)? {
             let dep = lookup::find(self.ctx, &dependency)?;
             if Installed::read(&self.ctx.layout, &dep.name)?.is_none() {
-                self.add(dep, None)?;
+                self.add(dep, None, true)?;
             }
         }
         Ok(())
     }
 }
 
-/// `depends` plus the helper apps the manifest's archives and scripts need.
+/// The apps an installed app needs: its `depends` and the helpers its archives and scripts use,
+/// by name, lowercase.
+#[must_use]
+pub fn needs(app: &Installed) -> Vec<String> {
+    let arch = app.info.arch().unwrap_or_else(Arch::system);
+    let helpers = helpers(&app.manifest, arch).unwrap_or_default();
+    helpers
+        .into_iter()
+        .map(str::to_owned)
+        .chain(
+            app.manifest
+                .depends
+                .iter()
+                .map(|dep| lookup::Query::parse(dep).map_or_else(|_| dep.clone(), |q| q.name())),
+        )
+        .map(|name| name.to_ascii_lowercase())
+        .collect()
+}
+
+/// `depends` plus the helper apps the manifest's archives and scripts need and that aren't
+/// there yet.
 pub fn dependencies(layout: &Layout, manifest: &Manifest, arch: Arch) -> Result<Vec<String>> {
+    let installed_helpers = [Helper::SevenZip, Helper::Innounp, Helper::Dark]
+        .into_iter()
+        .filter(|h| h.path(layout).is_some())
+        .map(Helper::app)
+        .collect::<Vec<_>>();
+    let mut deps: Vec<String> = helpers(manifest, arch)?
+        .into_iter()
+        .filter(|h| !installed_helpers.contains(h))
+        .map(str::to_owned)
+        .collect();
+    deps.extend(manifest.depends.iter().cloned());
+    Ok(deps)
+}
+
+/// The helper apps (7zip, innounp, dark) the manifest's archives and scripts need.
+fn helpers(manifest: &Manifest, arch: Arch) -> Result<BTreeSet<&'static str>> {
     let fields = manifest.fields(arch);
     let scripts = fields.scripts();
     let mut helpers = BTreeSet::new();
@@ -176,18 +229,7 @@ pub fn dependencies(layout: &Layout, manifest: &Manifest, arch: Arch) -> Result<
             helpers.insert(helper.app());
         }
     }
-    let installed_helpers = [Helper::SevenZip, Helper::Innounp, Helper::Dark]
-        .into_iter()
-        .filter(|h| h.path(layout).is_some())
-        .map(Helper::app)
-        .collect::<Vec<_>>();
-    let mut deps: Vec<String> = helpers
-        .into_iter()
-        .filter(|h| !installed_helpers.contains(h))
-        .map(str::to_owned)
-        .collect();
-    deps.extend(manifest.depends.iter().cloned());
-    Ok(deps)
+    Ok(helpers)
 }
 
 /// Downloads everything, then installs or updates each task in order. A task that fails (in
@@ -251,7 +293,11 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
                         if task.previous.is_none() {
                             let _ = std::fs::remove_dir(ctx.layout.app(&name));
                         }
+                        let mismatch = err.downcast_ref::<Mismatch>().is_some();
                         output::error(&err.context(format!("failed to {verb} '{name}'")));
+                        if mismatch {
+                            output::hint(crate::mismatch::explain(ctx, &task.found));
+                        }
                     }
                 }
             }
@@ -259,21 +305,36 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
         },
     );
 
-    let (updated, installed): (Vec<&Task>, Vec<&Task>) =
-        done.iter().partition(|t| t.previous.is_some());
-    if !installed.is_empty() {
-        output::summary(
-            format!("Installed {}", output::count(installed.len(), "app")),
-            start.elapsed(),
-        );
-    }
-    if !updated.is_empty() {
-        output::summary(
-            format!("Updated {}", output::count(updated.len(), "app")),
-            start.elapsed(),
-        );
-    }
+    summarize(start.elapsed(), &done);
     for task in &done {
+        show_notes(ctx, task);
+    }
+    show_suggestions(ctx, &done);
+    Ok(done.len())
+}
+
+/// `Installed 2 apps in 1.2s` (and updated, rolled back), then a line per app.
+fn summarize(elapsed: Duration, done: &[Task]) {
+    let (mut installed, mut updated, mut rolled_back) = (0, 0, 0);
+    for task in done {
+        match &task.previous {
+            None => installed += 1,
+            Some(p) if crate::version::is_newer(p.version(), &task.found.manifest.version) => {
+                rolled_back += 1;
+            }
+            Some(_) => updated += 1,
+        }
+    }
+    for (verb, count) in [
+        ("Installed", installed),
+        ("Updated", updated),
+        ("Rolled back", rolled_back),
+    ] {
+        if count > 0 {
+            output::summary(format!("{verb} {}", output::count(count, "app")), elapsed);
+        }
+    }
+    for task in done {
         let version = &task.found.manifest.version;
         match &task.previous {
             Some(previous) => output::change(
@@ -284,11 +345,6 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
             None => output::change(&Change::Added, &task.found.name, version),
         }
     }
-    for task in &done {
-        show_notes(ctx, task);
-    }
-    show_suggestions(ctx, &done);
-    Ok(done.len())
 }
 
 /// The checks before a task's downloads start: administrator rights, then script approval.
@@ -360,7 +416,7 @@ fn approve_scripts(
         found.name
     ));
     ensure!(
-        std::io::stdin().is_terminal(),
+        output::can_ask(),
         "refusing to run unreviewed scripts without a terminal to ask on"
     );
     ensure!(
@@ -450,6 +506,11 @@ fn apply(
     let integrated = integrate(ctx, task, &file_names, cmd, &activity).and_then(|()| {
         let previous_info = task.previous.as_ref().map_or_default(|p| p.info.clone());
         let info = InstallInfo {
+            // An update keeps whether the app was asked for.
+            dependency: task
+                .previous
+                .as_ref()
+                .map_or(task.dependency, |p| p.info.dependency),
             bucket: found.bucket.clone(),
             architecture: Some(task.arch.as_str().to_owned()),
             url: found.url.clone(),
@@ -457,23 +518,53 @@ fn apply(
             ..previous_info
         };
         std::fs::write(current.join(MANIFEST_FILE), &found.json)?;
-        write_json(&current.join(INFO_FILE), &info)
+        write_json(&current.join(INFO_FILE), &info)?;
+        record_previous(task, &app_dir.join(BACKUP), &current)
     });
-    if let Err(err) = integrated {
-        return Err(roll_back(ctx, task, err));
-    }
+    let kept_version = match integrated {
+        Ok(version) => version,
+        Err(err) => return Err(roll_back(ctx, task, err)),
+    };
 
-    // 5. Tidy up: the old version, Scoop's version folders, outdated downloads.
+    // 5. Tidy up: the old version, Scoop's version folders, downloads of other versions than
+    // this one and the one `rollback` goes back to.
     if task.previous.is_some() {
         activity.step("removing the old version");
     }
     remove_all_but_current(&app_dir)?;
-    cache::prune(
-        &layout.cache,
-        name,
-        options.use_cache.then_some(found.manifest.version.as_str()),
-    )?;
+    let mut keep: Vec<&str> = kept_version.iter().map(String::as_str).collect();
+    if options.use_cache {
+        keep.push(&found.manifest.version);
+    }
+    cache::prune(&layout.cache, name, &keep)?;
     Ok(())
+}
+
+/// Records the version an update replaced in `current`, for `rollback`. Reinstalling the same
+/// version keeps the record that version had. Returns the recorded version.
+fn record_previous(task: &Task, backup: &Path, current: &Path) -> Result<Option<String>> {
+    let Some(replaced) = &task.previous else {
+        return Ok(None);
+    };
+    let record = if replaced.version() == task.found.manifest.version {
+        match read_previous(backup) {
+            Ok(record) => record,
+            Err(err) => {
+                output::warn(format!("{err:#}"));
+                None
+            }
+        }
+    } else {
+        Some(Previous {
+            manifest: serde_json::from_str(replaced.json.trim_start_matches('\u{feff}'))?,
+            install: replaced.info.clone(),
+        })
+    };
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    write_json(&current.join(PREVIOUS_FILE), &record)?;
+    Ok(record.version().map(str::to_owned))
 }
 
 /// Moves `.new` into place as `current`, the old version (if any) to `.old`. On failure the old
@@ -672,7 +763,7 @@ pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool, yes: bool) -> Result<(
         }
         purge_leftovers(layout, app, arch, yes)?;
     }
-    cache::prune(&layout.cache, &app.name, None)?;
+    cache::prune(&layout.cache, &app.name, &[])?;
     Ok(())
 }
 
@@ -695,7 +786,7 @@ fn purge_leftovers(layout: &Layout, app: &Installed, arch: Arch, yes: bool) -> R
     }
     let remove = if yes {
         true
-    } else if std::io::stdin().is_terminal() {
+    } else if output::can_ask() {
         output::confirm("Remove these?")?
     } else {
         output::info("Run with --purge --yes to remove them non-interactively");

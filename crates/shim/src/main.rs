@@ -44,6 +44,13 @@ fn run() -> Result<ExitCode, String> {
     if !passed.is_empty() {
         command.raw_arg(passed);
     }
+    // A shim marked as a GUI program has no console. Its target is normally a GUI program too
+    // (the flag doesn't apply to those), except for gelato's scheduled updates: a console
+    // program started from it would open a console window.
+    if is_gui(&exe) {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 
     ignore_ctrl_c();
     let mut child = command
@@ -73,6 +80,25 @@ fn parse(text: &str) -> Option<(PathBuf, Option<&str>)> {
         }
     }
     path.map(|p| (p, args))
+}
+
+/// Whether the PE file at `path` is a Windows GUI program (subsystem 2).
+fn is_gui(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 1024];
+    let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else {
+        return false;
+    };
+    let head = &head[..n];
+    let Some(lfanew) = head
+        .get(0x3c..0x40)
+        .and_then(|b| b.try_into().ok())
+        .map(|b| u32::from_le_bytes(b) as usize)
+    else {
+        return false;
+    };
+    head.get(lfanew..lfanew + 4) == Some(b"PE\0\0")
+        && head.get(lfanew + 0x5c..lfanew + 0x5e) == Some(&[2, 0])
 }
 
 /// The raw command line after the program name, as Windows parses it.
@@ -171,6 +197,18 @@ mod tests {
             .unwrap();
         end_with_shim(&child);
         assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn tells_gui_programs_from_console_ones() {
+        assert!(!is_gui(&std::env::current_exe().unwrap()));
+        assert!(is_gui(std::path::Path::new(r"C:\Windows\explorer.exe")));
+        assert!(!is_gui(std::path::Path::new(r"C:\does\not\exist.exe")));
+        let dir = std::env::temp_dir().join(format!("shim-pe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("short.exe"), b"MZ").unwrap();
+        assert!(!is_gui(&dir.join("short.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

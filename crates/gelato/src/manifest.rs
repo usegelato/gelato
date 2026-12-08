@@ -498,6 +498,60 @@ fn refuses_non_admin(pre: &[String], installer: Option<&Installer>, post: &[Stri
         .any(|line| NOT_ADMIN.is_match(line))
 }
 
+/// Where to read what's new in a manifest's version: the GitHub release its download comes
+/// from, else the releases of the GitHub project its `checkver` or homepage names. `None` for
+/// projects not on GitHub.
+#[must_use]
+pub fn release_notes(json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Urls {
+        #[serde(default)]
+        url: List<String>,
+    }
+    #[derive(Deserialize)]
+    struct Sources {
+        homepage: Option<String>,
+        checkver: Option<serde_json::Value>,
+        #[serde(default)]
+        url: List<String>,
+        #[serde(default)]
+        architecture: BTreeMap<String, Urls>,
+    }
+    static RELEASE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/")
+            .expect("valid regex")
+    });
+    static REPO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^https://(?:api\.github\.com/repos|github\.com)/([^/#?]+/[^/#?]+)")
+            .expect("valid regex")
+    });
+    let sources: Sources = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
+    let downloads = sources
+        .url
+        .iter()
+        .chain(sources.architecture.values().flat_map(|a| a.url.iter()));
+    for url in downloads {
+        if let Some(c) = RELEASE.captures(url) {
+            return Some(format!(
+                "https://github.com/{}/releases/tag/{}",
+                &c[1], &c[2]
+            ));
+        }
+    }
+    let checkver = sources.checkver.as_ref();
+    let candidates = [
+        checkver
+            .and_then(|c| c.get("github"))
+            .and_then(|v| v.as_str()),
+        checkver.and_then(|c| c.get("url")).and_then(|v| v.as_str()),
+        sources.homepage.as_deref(),
+    ];
+    candidates.into_iter().flatten().find_map(|url| {
+        let repo = REPO.captures(url)?[1].trim_end_matches(".git").to_owned();
+        Some(format!("https://github.com/{repo}/releases"))
+    })
+}
+
 /// Scoop allows letters, digits, `.`, `-`, `+` and `_`; anything else could escape a path.
 pub fn validate_version(version: &str) -> Result<()> {
     ensure!(
@@ -669,6 +723,40 @@ mod tests {
         assert!(m.base.bins().is_err());
         assert!(m.persist().is_err());
         assert!(Manifest::from_json(r#"{"version":"..\\x"}"#).is_err());
+    }
+
+    #[test]
+    fn release_notes_come_from_github() {
+        let notes = |json: &str| release_notes(json);
+        assert_eq!(
+            notes(
+                r#"{"version":"1","architecture":{"64bit":{"url":"https://github.com/o/r/releases/download/v1.2/x.zip"}}}"#
+            )
+            .as_deref(),
+            Some("https://github.com/o/r/releases/tag/v1.2")
+        );
+        assert_eq!(
+            notes(r#"{"version":"1","url":"https://x/a.zip","checkver":{"github":"https://github.com/o/r"}}"#)
+                .as_deref(),
+            Some("https://github.com/o/r/releases")
+        );
+        assert_eq!(
+            notes(
+                r#"{"version":"1","checkver":{"url":"https://api.github.com/repos/o/r/releases/latest","jsonpath":"$.tag_name"}}"#
+            )
+            .as_deref(),
+            Some("https://github.com/o/r/releases")
+        );
+        assert_eq!(
+            notes(r#"{"version":"1","homepage":"https://github.com/o/r.git","checkver":"github"}"#)
+                .as_deref(),
+            Some("https://github.com/o/r/releases")
+        );
+        assert_eq!(
+            notes(r#"{"version":"1","homepage":"https://example.com"}"#),
+            None
+        );
+        assert_eq!(notes("not json"), None);
     }
 
     #[test]

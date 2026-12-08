@@ -90,6 +90,7 @@ impl World {
             .env("LOCALAPPDATA", self.dir.path().join("localappdata"))
             .env("USERPROFILE", self.dir.path().join("home"))
             .env("GELATO_TEST_ENV_KEY", &self.env_key)
+            .env("GELATO_TEST_GITHUB_API", self.server.url("/api"))
             .env("NO_COLOR", "1")
             .env_remove("SCOOP_GH_TOKEN")
             .env_remove("GITHUB_TOKEN")

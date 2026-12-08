@@ -3,6 +3,7 @@ use anyhow::Result;
 use crate::ctx::Ctx;
 use crate::env;
 use crate::extract::Helper;
+use crate::installed::Installed;
 use crate::layout::Layout;
 use crate::output;
 
@@ -44,6 +45,16 @@ pub fn run(ctx: &Ctx) -> Result<()> {
             "{} is left over from an interrupted install; run `gelato cleanup *`",
             Layout::friendly(&leftover)
         ));
+    }
+    for app in Installed::all(layout)? {
+        for path in crate::link::unlinked_persist(layout, &app) {
+            problem(format!(
+                "{} is no longer linked to its persisted copy, so changes to it would be lost \
+                 with the next update; run `gelato reset {}` to keep the newer one",
+                Layout::friendly(&path),
+                app.name
+            ));
+        }
     }
 
     if problems == 0 {

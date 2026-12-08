@@ -1,9 +1,11 @@
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::bucket::Bucket;
 use crate::ctx::Ctx;
+use crate::known;
 use crate::manifest::{List, Pair};
+use crate::output;
 
 /// Just what search shows; skips parsing (and validating) whole manifests.
 #[derive(Deserialize)]
@@ -21,14 +23,26 @@ struct ArchBins {
     bin: List<Pair>,
 }
 
+/// One app found, as `search --json` shows it.
+#[derive(Serialize)]
+struct Hit {
+    name: String,
+    /// `None` for apps in buckets that aren't added (only their names are known).
+    version: Option<String>,
+    bucket: String,
+    bucket_added: bool,
+    /// The commands that matched, when the app's name didn't.
+    binaries: Vec<String>,
+}
+
 /// `search [query]`: a case-insensitive regex over app names and command names.
-pub fn run(ctx: &Ctx, query: Option<&str>) -> Result<()> {
+pub fn run(ctx: &Ctx, query: Option<&str>, json: bool) -> Result<()> {
     let pattern = regex::RegexBuilder::new(query.unwrap_or(""))
         .case_insensitive(true)
         .build()?;
     let buckets = Bucket::all(&ctx.layout)?;
     // Buckets are independent: read them in parallel.
-    let results: Vec<Result<Vec<Vec<String>>>> = std::thread::scope(|scope| {
+    let results: Vec<Result<Vec<Hit>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = buckets
             .iter()
             .map(|bucket| scope.spawn(|| search(bucket, &pattern)))
@@ -42,15 +56,49 @@ pub fn run(ctx: &Ctx, query: Option<&str>) -> Result<()> {
     for result in results {
         rows.extend(result?);
     }
+    if rows.is_empty() && query.is_some() {
+        // Like Scoop: look in the known buckets that aren't added before giving up.
+        let elsewhere = known::find(ctx, |app| pattern.is_match(app));
+        if !elsewhere.is_empty() {
+            output::info(format!(
+                "No matches in your buckets; found in {}",
+                known::hint(&elsewhere)
+            ));
+            rows = elsewhere
+                .into_iter()
+                .map(|m| Hit {
+                    name: m.app,
+                    version: None,
+                    bucket: m.bucket,
+                    bucket_added: false,
+                    binaries: Vec::new(),
+                })
+                .collect();
+        }
+    }
+    if json {
+        return super::print_json(&rows);
+    }
     if rows.is_empty() {
-        crate::output::info("No matches found");
+        output::info("No matches found");
         return Ok(());
     }
-    super::table(&["Name", "Version", "Source", "Binaries"], &rows);
+    let cells: Vec<Vec<String>> = rows
+        .into_iter()
+        .map(|hit| {
+            vec![
+                hit.name,
+                hit.version.unwrap_or_default(),
+                hit.bucket,
+                hit.binaries.join(" | "),
+            ]
+        })
+        .collect();
+    super::table(&["Name", "Version", "Source", "Binaries"], &cells);
     Ok(())
 }
 
-fn search(bucket: &Bucket, pattern: &regex::Regex) -> Result<Vec<Vec<String>>> {
+fn search(bucket: &Bucket, pattern: &regex::Regex) -> Result<Vec<Hit>> {
     let mut rows = Vec::new();
     for entry in bucket.manifests()? {
         let Ok(summary) =
@@ -79,12 +127,13 @@ fn search(bucket: &Bucket, pattern: &regex::Regex) -> Result<Vec<Vec<String>>> {
             } else {
                 commands
             };
-            rows.push(vec![
-                entry.name,
-                summary.version,
-                bucket.name.clone(),
-                shown.join(" | "),
-            ]);
+            rows.push(Hit {
+                name: entry.name,
+                version: Some(summary.version),
+                bucket: bucket.name.clone(),
+                bucket_added: true,
+                binaries: shown,
+            });
         }
     }
     Ok(rows)

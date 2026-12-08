@@ -29,7 +29,11 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, with_cache: bool) -> Result<()
             output::error(&err.context(format!("couldn't clean up '{}'", app.name)));
         }
         if with_cache {
-            freed += cache::prune_from(&cached, &app.name, Some(app.version()))?;
+            // The previous version's downloads stay for `rollback`.
+            let previous = app.previous().ok().flatten();
+            let mut keep = vec![app.version()];
+            keep.extend(previous.as_ref().and_then(|p| p.version()));
+            freed += cache::prune_from(&cached, &app.name, &keep)?;
         }
     }
     output::summary(
@@ -41,6 +45,25 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, with_cache: bool) -> Result<()
     );
     if with_cache {
         output::info(format!("Freed {} of downloads", human_size(freed)));
+    }
+    if all || apps.iter().any(|a| a == "*") {
+        // Dependencies nothing needs anymore, such as one an app's update dropped.
+        let mut removed = Vec::new();
+        failed += super::install::remove_unneeded(ctx, None, &mut removed);
+        if !removed.is_empty() {
+            let noun = if removed.len() == 1 {
+                "dependency"
+            } else {
+                "dependencies"
+            };
+            output::summary(
+                format!("Uninstalled {} {noun} nothing needs anymore", removed.len()),
+                start.elapsed(),
+            );
+            for app in &removed {
+                output::change(&output::Change::Removed, &app.name, app.version());
+            }
+        }
     }
     if failed > 0 {
         bail!("{} failed", output::count(failed, "app"));

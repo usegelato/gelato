@@ -10,6 +10,7 @@ same root (`$env:SCOOP`, the `root_path` config, or `~\scoop`) and config file, 
   apps\<app>\current\       real directory, the only version installed
     scoop-manifest.json     the manifest it was installed from
     scoop-install.json      bucket or URL, architecture, hold, approved script digest
+    gelato-previous.json    manifest and receipt of the version the last update replaced
   buckets\<name>\           git repositories (gelato's are bare and shallow)
   cache\                    downloads, named as Scoop names them: <app>#<version>#<url hash><ext>
   persist\<app>\            data kept across updates
@@ -31,6 +32,12 @@ download all + verify hashes → extract into apps\<app>\.new
 → pre_install, installer, persist, shims, shortcuts, psmodule, env, post_install
 → write receipts → delete everything in apps\<app> but current → prune the app's cache
 ```
+
+An update records the version it replaced in `gelato-previous.json`, and its downloads stay in
+the cache (`cleanup --cache` keeps them too). `rollback` installs that version through the same
+transaction, from the cache when the files are there, and holds the app so `update *` doesn't
+undo it. That covers what `app@version` is mostly wanted for without keeping version folders;
+a second `rollback` goes forward again.
 
 Each app is its own transaction: when one fails (planning, download, install), the others
 still go ahead, and the command fails at the end.
@@ -55,6 +62,19 @@ the app that owned a command is uninstalled, another installed app that provides
 command over (as in Scoop; `gelato shim alter` switches by hand).
 `--purge` also removes `persist\<app>`. The app's downloads leave the cache too.
 
+Persisted files are hard links and persisted folders junctions, as in Scoop. An app that saves
+by writing a new file and renaming it over the old one breaks the hard link: its changes then
+live only in the app's folder, and Scoop loses them with the next update. Before unlinking (on
+update, uninstall and `reset`), gelato compares each file with its persisted copy by file ID;
+a copy that is no longer linked is saved to `persist` if it is the newer one, and so are the
+files in a folder the app put where the junction was. `checkup` lists such paths.
+
+The receipt marks apps installed only as dependencies (`"dependency": true`; asking for one
+by name with `install` clears it). Uninstalling warns when apps that stay need one of the apps
+going, and then also uninstalls the dependencies the removed apps were the last to need, and
+in turn theirs. `cleanup *` removes any other dependency nothing needs, such as one an update
+dropped. Apps Scoop installed carry no mark and are never removed this way.
+
 An uninstall is all or nothing: before any uninstall step runs, `apps\<app>` is renamed into
 a trash folder and back, so a file in use stops it while everything is intact. Afterwards the
 folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
@@ -63,7 +83,10 @@ folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
 
 - **Hashes are mandatory.** A download without one is refused unless `--skip-hash-check` is
   given. The hash, not the transport, is the integrity guarantee, so plain `http` URLs are
-  allowed (127 in the surveyed buckets).
+  allowed (127 in the surveyed buckets). A mismatch comes with a hint: gelato fetches the app's
+  bucket and either says it has a fixed manifest now (run the command again) or that the file
+  was replaced upstream, with when the manifest last changed and where to report it (GitHub's
+  API, for buckets on GitHub).
 - **Paths are confined.** Archive entries with absolute paths or `..` are refused, links in
   archives are skipped, and shim, shortcut and persist names and `extract_dir`/`extract_to`
   can't leave the app's directory.
@@ -77,6 +100,10 @@ folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
 - **No elevation**, user-scope environment only. `--global` is out of scope for v1.
 - **No silent bucket switch:** an installed app updates from the bucket it came from. A name in
   two buckets warns and takes the first (known buckets first); write `bucket/app` to choose.
+  An app in none of the added buckets is looked up in the known buckets that aren't added, and
+  the error names the bucket to add (`search` lists such apps too, as Scoop's does). Each
+  bucket's file list comes from GitHub's tree API and is cached for a day in
+  `cache\gelato-known-buckets.json`; nothing is ever added or installed from there unasked.
 - `unsafe` is denied workspace-wide and allowed only in `gelato::sys` and the shim's three
   Win32 functions.
 
@@ -135,7 +162,17 @@ Output follows uv:
 ## Self-update and releases
 
 `gelato update` without arguments updates gelato and the buckets; `install` does the same
-first when the last update is over 3 hours old, as Scoop does. Gelato updates itself from the
+first when the last update is over 3 hours old, as Scoop does (`auto_refresh` sets the hours or
+turns it off).
+
+`gelato config auto_update daily` (or `weekly`) registers a per-user Scheduled Task, created
+from an XML definition with `schtasks` (no elevation): at noon, or at the next logon when that
+was missed, it runs `update --all --scheduled`, which refreshes first whatever `auto_refresh`
+says and never asks (scripts that need approval fail for that app). The task starts
+`apps\gelato\auto-update.exe`, a copy of the shim launcher marked as a GUI program pointing at
+gelato.exe; a GUI-subsystem launcher starts its target with `CREATE_NO_WINDOW`, so no console
+window opens. It lives outside `shims`, so refreshing the shims doesn't turn it back into a
+console program. `off` deletes the task and the launcher. Gelato updates itself from the
 [usegelato/gelato](https://github.com/usegelato/gelato) GitHub releases, verifying the asset's
 SHA-256 digest from the release API (no release yet is not an error). The running exe is
 renamed aside (Windows allows that) and replaced; the leftover is removed on the next run.
@@ -175,6 +212,8 @@ Everything gelato writes can be redirected, which the end-to-end tests use:
 | `XDG_CONFIG_HOME` | the config file |
 | `APPDATA` | Start menu shortcuts |
 | `GELATO_TEST_ENV_KEY` | user environment: `HKCU\<key>` instead of `HKCU\Environment` |
+| `GELATO_TEST_GITHUB_API` | GitHub's API (known-bucket listings) |
+| `GELATO_TEST_SCHTASKS` | the program run instead of `schtasks.exe` |
 
 ## Bucket survey
 

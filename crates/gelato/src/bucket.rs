@@ -186,6 +186,24 @@ impl Bucket {
         }
     }
 
+    /// Where an app's manifest lives in the repository: `bucket/<app>.json` or `<app>.json`.
+    #[must_use]
+    pub fn manifest_path(&self, app: &str) -> String {
+        let nested = gix::open(&self.path).is_ok_and(|repo| {
+            read_commit(&repo)
+                .and_then(|id| Ok(repo.find_commit(id)?.tree()?))
+                .is_ok_and(|root| {
+                    root.find_entry("bucket")
+                        .is_some_and(|e| e.mode().is_tree())
+                })
+        });
+        if nested {
+            format!("bucket/{app}.json")
+        } else {
+            format!("{app}.json")
+        }
+    }
+
     /// Counts manifests without reading or decompressing any blob objects.
     pub fn manifest_count(&self) -> Result<usize> {
         if let Ok(repo) = gix::open(&self.path) {

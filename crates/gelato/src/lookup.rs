@@ -181,14 +181,19 @@ impl<'a> Cache<'a> {
         })
     }
 
-    /// Only the latest version string for an installed app, skipping full manifest parsing.
-    pub fn latest_version(&mut self, app: &Installed) -> Result<String> {
+    /// The latest version of an installed app and where to read what changed, skipping full
+    /// manifest parsing.
+    pub fn latest(&mut self, app: &Installed) -> Result<Latest> {
         #[derive(Deserialize)]
         struct VersionOnly {
             version: String,
         }
         let Some(bucket_name) = app.info.bucket.as_deref() else {
-            return Ok(for_installed(self.ctx, app)?.manifest.version);
+            let found = for_installed(self.ctx, app)?;
+            return Ok(Latest {
+                release_notes: crate::manifest::release_notes(&found.json),
+                version: found.manifest.version,
+            });
         };
         let open = self.bucket(bucket_name)?.with_context(|| {
             format!(
@@ -202,8 +207,17 @@ impl<'a> Cache<'a> {
         let parsed: VersionOnly =
             serde_json::from_str(entry.json.trim_start_matches('\u{feff}'))
                 .with_context(|| format!("invalid manifest '{}/{}'", open.name, entry.name))?;
-        Ok(parsed.version)
+        Ok(Latest {
+            version: parsed.version,
+            release_notes: crate::manifest::release_notes(&entry.json),
+        })
     }
+}
+
+/// What [`Cache::latest`] finds.
+pub struct Latest {
+    pub version: String,
+    pub release_notes: Option<String>,
 }
 
 /// The latest manifest for an installed app, from where it was installed.
@@ -233,9 +247,16 @@ fn find_in_buckets(ctx: &Ctx, name: &str) -> Result<Found> {
         }
     }
     let mut found = found.into_iter();
-    let first = found
-        .next()
-        .with_context(|| format!("couldn't find manifest for '{name}'"))?;
+    let Some(first) = found.next() else {
+        let elsewhere = crate::known::find(ctx, |app| app.eq_ignore_ascii_case(name));
+        if elsewhere.is_empty() {
+            bail!("couldn't find manifest for '{name}'");
+        }
+        bail!(
+            "couldn't find '{name}' in your buckets; it's in {}",
+            crate::known::hint(&elsewhere)
+        );
+    };
     let others: Vec<_> = found.filter_map(|f| f.bucket).collect();
     if !others.is_empty() {
         crate::output::warn(format!(

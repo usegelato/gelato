@@ -128,6 +128,96 @@ fn hold_blocks_updates_until_unhold() {
     world.fails(&["hold", "nope"]);
 }
 
+/// `--json` prints what the tables show, for scripts.
+#[test]
+fn json_output_for_scripts() {
+    let world = installed_demo();
+    let parse = |args: &[&str]| -> serde_json::Value {
+        let run = world.ok(args);
+        serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {run}"))
+    };
+
+    let list = parse(&["list", "--json"]);
+    assert_eq!(list[0]["name"], "demo");
+    assert_eq!(list[0]["version"], "1.0");
+    assert_eq!(list[0]["source"], "local");
+    assert_eq!(list[0]["held"], false);
+    assert_eq!(list[0]["dependency"], false);
+    assert!(list[0]["updated"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(parse(&["list", "nothing", "--json"]), json!([]));
+
+    assert_eq!(parse(&["status", "--local", "--json"]), json!([]));
+    let mut manifest = demo_app(&world, "2.0");
+    manifest["checkver"] = json!({ "github": "https://github.com/example/demo" });
+    world.manifest("local", "demo", &manifest);
+    let status = parse(&["status", "--local", "--json"]);
+    assert_eq!(
+        status,
+        json!([{
+            "name": "demo",
+            "installed": "1.0",
+            "latest": "2.0",
+            "outdated": true,
+            "missing_dependencies": [],
+            "held": false,
+            "release_notes": "https://github.com/example/demo/releases",
+        }])
+    );
+
+    let info = parse(&["info", "demo", "--json"]);
+    assert_eq!(info["name"], "demo");
+    assert_eq!(info["version"], "2.0");
+    assert_eq!(info["installed"]["version"], "1.0");
+    assert!(
+        info["binaries"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("demo")),
+        "{info}"
+    );
+    assert_eq!(info["downloads"].as_array().unwrap().len(), 1);
+
+    let search = parse(&["search", "dem", "--json"]);
+    assert_eq!(search[0]["name"], "demo");
+    assert_eq!(search[0]["version"], "2.0");
+    assert_eq!(search[0]["bucket"], "local");
+    assert_eq!(search[0]["bucket_added"], true);
+
+    let which = parse(&["which", "demo", "--json"]);
+    assert_eq!(which["command"], "demo");
+    assert!(
+        which["path"].as_str().unwrap().contains(r"apps\demo"),
+        "{which}"
+    );
+    assert!(which["shim"].as_str().unwrap().contains("shims"), "{which}");
+}
+
+#[test]
+fn status_links_to_the_release_notes() {
+    let world = installed_demo();
+    let mut manifest = demo_app(&world, "2.0");
+    manifest["checkver"] = json!({ "github": "https://github.com/example/demo" });
+    world.manifest("local", "demo", &manifest);
+    let status = world.ok(&["status", "--local"]);
+    let header = status.stdout.lines().next().unwrap();
+    let row = status.stdout.lines().nth(1).unwrap();
+    assert!(header.ends_with("Release notes"), "{status}");
+    assert!(
+        row.ends_with("https://github.com/example/demo/releases"),
+        "{status}"
+    );
+    assert_eq!(
+        header.find("Release notes"),
+        row.find("https://"),
+        "aligned: {status}"
+    );
+
+    // Without one, no column.
+    world.manifest("local", "demo", &demo_app(&world, "2.0"));
+    let status = world.ok(&["status", "--local"]);
+    assert!(!status.stdout.contains("Release notes"), "{status}");
+}
+
 #[test]
 fn dependencies_install_first() {
     let world = World::new();
@@ -176,6 +266,87 @@ fn dependencies_install_first() {
     assert!(world.current("lib").join("lib.txt").is_file());
 }
 
+/// Apps installed only as dependencies go when the last app that needs them goes, with
+/// `uninstall`, or with `cleanup *` when an update stopped needing them.
+#[test]
+fn dependencies_go_when_nothing_needs_them_anymore() {
+    let world = World::new();
+    let simple = |app: &str, depends: &[&str]| {
+        let (url, hash) = world.serve(&format!("/{app}.zip"), zip(&[("x.txt", app.as_bytes())]));
+        world.manifest(
+            "local",
+            app,
+            &json!({ "version": "1", "url": url, "hash": hash, "depends": depends }),
+        );
+    };
+    simple("base", &[]);
+    simple("lib", &["base"]);
+    simple("one", &["local/lib"]);
+    simple("two", &["lib"]);
+    world.ok(&["install", "one", "two"]);
+    let list = world.ok(&["list"]).stdout;
+    let lib_line = list.lines().find(|l| l.starts_with("lib")).unwrap();
+    assert!(lib_line.contains("Dependency"), "{list}");
+
+    let run = world.ok(&["uninstall", "lib"]);
+    assert!(
+        run.stderr.contains("'lib' is needed by 'one', 'two'"),
+        "{run}"
+    );
+    world.ok(&["install", "lib"]);
+    assert!(
+        !world
+            .ok(&["list"])
+            .stdout
+            .lines()
+            .any(|l| l.starts_with("lib") && l.contains("Dependency"))
+    );
+    world.ok(&["uninstall", "lib"]);
+    world.ok(&["uninstall", "one", "two"]);
+    assert!(!world.apps().join("base").exists(), "base went with lib");
+
+    // Needed by another app: it stays until that one goes, then takes its own along.
+    world.ok(&["install", "one", "two"]);
+    let run = world.ok(&["uninstall", "one"]);
+    assert!(!run.stderr.contains("- lib"), "{run}");
+    let run = world.ok(&["uninstall", "two"]);
+    assert!(
+        run.stderr.contains("- lib") && run.stderr.contains("- base"),
+        "{run}"
+    );
+    assert!(run.stderr.contains("Uninstalled 3 apps"), "{run}");
+
+    // Asked for by name: it stays.
+    world.ok(&["install", "one"]);
+    let run = world.ok(&["install", "lib"]);
+    assert!(
+        run.stderr.contains("now stays until you uninstall it"),
+        "{run}"
+    );
+    let run = world.ok(&["uninstall", "one"]);
+    assert!(!run.stderr.contains("- lib"), "{run}");
+    world.ok(&["uninstall", "lib"]);
+
+    // An update that drops a dependency leaves it for `cleanup *`.
+    world.ok(&["install", "two"]);
+    let (url, hash) = world.serve("/two2.zip", zip(&[("x.txt", b"two 2")]));
+    world.manifest(
+        "local",
+        "two",
+        &json!({ "version": "2", "url": url, "hash": hash }),
+    );
+    world.ok(&["update", "two"]);
+    assert!(world.current("lib").is_dir());
+    let run = world.ok(&["cleanup", "*"]);
+    assert!(
+        run.stderr
+            .contains("Uninstalled 2 dependencies nothing needs anymore"),
+        "{run}"
+    );
+    assert!(!world.apps().join("lib").exists());
+    assert!(world.current("two").is_dir());
+}
+
 #[test]
 fn config_reads_writes_and_removes() {
     let world = World::new();
@@ -190,6 +361,115 @@ fn config_reads_writes_and_removes() {
     assert!(world.config().get("use_lessmsi").is_none());
     let missing = world.run(&["config", "use_lessmsi"]);
     assert!(missing.stdout.trim().is_empty(), "{missing}");
+}
+
+#[test]
+fn auto_refresh_sets_when_install_updates_first() {
+    let world = World::new();
+    world.manifest("local", "demo", &demo_app(&world, "1.0"));
+    world.set_config("last_update", json!("2020-01-01T00:00:00Z"));
+    world.ok(&["config", "auto_refresh", "false"]);
+    world.ok(&["install", "demo"]);
+    assert_eq!(world.server.hits("/release.json"), 0, "no refresh");
+
+    let run = world.fails(&["config", "auto_refresh", "soon"]);
+    assert!(run.stderr.contains("number of hours"), "{run}");
+    world.ok(&["config", "auto_refresh", "48"]);
+    world.ok(&["uninstall", "demo"]);
+    world.ok(&["install", "demo"]);
+    assert_eq!(
+        world.server.hits("/release.json"),
+        1,
+        "stale after 48 hours"
+    );
+    world.ok(&["uninstall", "demo"]);
+    world.ok(&["install", "demo"]);
+    assert_eq!(world.server.hits("/release.json"), 1, "fresh now");
+}
+
+/// `auto_update` registers a task (here with a stand-in for schtasks.exe) that runs a hidden
+/// launcher, which updates every app that isn't held.
+#[test]
+fn auto_update_schedules_updates_of_all_apps() {
+    let world = installed_demo();
+    let fake = world.dir.path().join("schtasks.cmd");
+    let log = world.dir.path().join("schtasks.log");
+    let xml = world.dir.path().join("task.xml");
+    std::fs::write(
+        &fake,
+        format!(
+            "@echo %* >> \"{}\"\r\n@if /i \"%1\"==\"/Create\" copy /y \"%~5\" \"{}\" >nul\r\n",
+            log.display(),
+            xml.display()
+        ),
+    )
+    .unwrap();
+    common::ensure_shim_launcher();
+    let gelato = |args: &[&str]| {
+        common::Run::from(
+            world
+                .command(std::path::Path::new(env!("CARGO_BIN_EXE_gelato")), args)
+                .env("GELATO_TEST_SCHTASKS", &fake)
+                .output()
+                .unwrap(),
+        )
+    };
+
+    let run = gelato(&["config", "auto_update", "daily"]);
+    assert!(run.success, "{run}");
+    assert!(run.stderr.contains("every day"), "{run}");
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("/Create /TN \"gelato auto-update\"")
+    );
+    let bytes = std::fs::read(&xml).unwrap();
+    let units: Vec<u16> = bytes[2..]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let task = String::from_utf16(&units).unwrap();
+    let launcher = world.apps().join(r"gelato\auto-update.exe");
+    assert!(task.contains(&launcher.display().to_string()), "{task}");
+    assert!(task.contains("<DaysInterval>1</DaysInterval>"), "{task}");
+    assert_eq!(world.config()["auto_update"], "daily");
+    let shim = std::fs::read_to_string(launcher.with_extension("shim")).unwrap();
+    assert!(shim.contains("update --all --scheduled"), "{shim}");
+    assert!(!gelato(&["config", "auto_update", "hourly"]).success);
+
+    // What the task runs: gelato and the buckets are refreshed even with `auto_refresh` off,
+    // then every app is updated.
+    world.ok(&["config", "auto_refresh", "false"]);
+    world.manifest("local", "demo", &demo_app(&world, "2.0"));
+    let hits = world.server.hits("/release.json");
+    let status = world.command(&launcher, &[]).status().unwrap();
+    assert!(status.success());
+    assert_eq!(run_cmd(&world.shims().join("demo.cmd")), "demo 2.0 x");
+    assert_eq!(world.server.hits("/release.json"), hits + 1);
+
+    let run = gelato(&["config", "auto_update", "weekly"]);
+    assert!(run.success, "{run}");
+    let weekly: Vec<u16> = std::fs::read(&xml).unwrap()[2..]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert!(
+        String::from_utf16(&weekly)
+            .unwrap()
+            .contains("<DaysInterval>7</DaysInterval>")
+    );
+    let run = gelato(&["config", "auto_update", "off"]);
+    assert!(run.success, "{run}");
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("/Delete /TN \"gelato auto-update\"")
+    );
+    assert!(!launcher.exists());
+    assert!(world.config().get("auto_update").is_none());
+    assert!(gelato(&["config", "auto_update", "daily"]).success);
+    assert!(gelato(&["config", "rm", "auto_update"]).success);
+    assert!(!launcher.exists());
 }
 
 #[test]

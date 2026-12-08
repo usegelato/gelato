@@ -10,9 +10,13 @@ It also fixes a few things that bug Scoop users:
 - An update replaces the app in place. The app's folder never changes, so pinned taskbar
   icons and shortcuts keep working, and there are no old versions to clean up.
 - Uninstalling removes everything the app added: shims, shortcuts, PATH entries, environment
-  variables and cached downloads. Your settings in `persist` stay unless you pass `--purge`.
+  variables, cached downloads and the dependencies it brought along that nothing else needs.
+  Your settings in `persist` stay unless you pass `--purge`.
 - Every download is checked against the hash in its manifest. Apps from buckets outside
   Scoop's known list show you their install scripts and ask before running them.
+- No telemetry. Gelato only contacts your buckets, the download addresses in manifests, and
+  GitHub's API: for its own updates, to find apps in known buckets you haven't added, and to
+  see how old a manifest is when a download fails its hash check.
 
 ## Install
 
@@ -46,7 +50,9 @@ gelato install git ripgrep        # install apps (and what they depend on)
 gelato update                     # update Gelato and your buckets
 gelato update *                   # update all apps
 gelato hold git                   # keep git at its current version
-gelato status                     # see what's outdated
+gelato rollback git               # go back to the version before the last update (and hold it)
+gelato status                     # see what's outdated, with links to the release notes
+gelato status --json              # list, info, search and which also print JSON, for scripts
 gelato uninstall ripgrep --purge  # remove an app and its settings
 gelato export > apps.json         # save your setup...
 gelato import apps.json           # ...and restore it on another machine
@@ -63,9 +69,15 @@ Gelato reads Scoop's config file, `~\.config\scoop\config.json`. Change it with
 and `default_architecture`. The `SCOOP`, `SCOOP_CACHE` and `SCOOP_GH_TOKEN` (or
 `GITHUB_TOKEN`) environment variables work as they do in Scoop.
 
-Two settings are Gelato's own:
+These settings are Gelato's own:
 
 ```powershell
+# Update your apps in the background, daily or weekly (a Scheduled Task; no admin rights).
+# Held apps stay as they are. `off` removes the task.
+gelato config auto_update daily
+# Before `install`, Gelato updates itself and the buckets if that was over 3 hours ago.
+# Change the hours, or turn it off (`gelato update` still does it by hand).
+gelato config auto_refresh false
 # Run install scripts from these buckets without asking (as for Scoop's own buckets)
 gelato config trusted_buckets my-bucket,work
 # Update Gelato from a fork or mirror (a GitHub "latest release" API URL)

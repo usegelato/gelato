@@ -33,26 +33,27 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Cat { app } => query::cat(&ctx, &app),
         Command::Checkup => checkup::run(&ctx),
         Command::Cleanup { apps, all, cache } => cleanup::run(&ctx, &apps, all, cache),
-        Command::Config { name, value } => config::run(name.as_deref(), value),
+        Command::Config { name, value } => config::run(&ctx, name.as_deref(), value),
         Command::Depends { app } => query::depends(&ctx, &app),
         Command::Download { apps, force, fetch } => install::download(&ctx, &apps, force, &fetch),
         Command::Export { config } => export::export(&ctx, config),
         Command::Hold { apps } => query::hold(&ctx, &apps, true),
         Command::Home { app } => query::home(&ctx, &app),
         Command::Import { file } => export::import(&ctx, &file),
-        Command::Info { app } => info::run(&ctx, &app),
+        Command::Info { app, json } => info::run(&ctx, &app, json.json),
         Command::Install {
             apps,
             independent,
             fetch,
         } => install::install(&ctx, &apps, independent, &fetch),
-        Command::List { query } => list::run(&ctx, query.as_deref()),
+        Command::List { query, json } => list::run(&ctx, query.as_deref(), json.json),
         Command::Prefix { app } => query::prefix(&ctx, &app),
         Command::Reset { apps } => reset::run(&ctx, &apps),
-        Command::Search { query } => search::run(&ctx, query.as_deref()),
+        Command::Rollback { apps } => update::rollback(&ctx, &apps),
+        Command::Search { query, json } => search::run(&ctx, query.as_deref(), json.json),
         Command::Setup => setup::run(&ctx),
         Command::Shim(command) => shim::run(&ctx, command),
-        Command::Status { local } => status::run(&ctx, local),
+        Command::Status { local, json } => status::run(&ctx, local, json.json),
         Command::Unhold { apps } => query::hold(&ctx, &apps, false),
         Command::Uninstall { apps, purge, yes } => install::uninstall(&ctx, &apps, purge, yes),
         Command::Update {
@@ -62,6 +63,7 @@ pub fn run(cli: Cli) -> Result<()> {
             independent,
             no_cache,
             skip_hash_check,
+            scheduled,
         } => {
             let options = crate::install::Options {
                 use_cache: !no_cache,
@@ -69,9 +71,9 @@ pub fn run(cli: Cli) -> Result<()> {
                 independent,
                 arch: None,
             };
-            update::run(&ctx, &apps, all, force, options)
+            update::run(&ctx, &apps, all, force, scheduled, options)
         }
-        Command::Which { command } => query::which(&ctx, &command),
+        Command::Which { command, json } => query::which(&ctx, &command, json.json),
     }
 }
 
@@ -88,6 +90,15 @@ fn installed_apps(ctx: &Ctx, names: &[String], all: bool) -> Result<Vec<Installe
 
 /// Prints rows as aligned columns on stdout, with a bold header.
 fn table(headers: &[&str], rows: &[Vec<String>]) {
+    print_table(headers, rows, false);
+}
+
+/// [`table`] with the last column dimmed, for details of lesser importance such as links.
+fn table_dim_last(headers: &[&str], rows: &[Vec<String>]) {
+    print_table(headers, rows, true);
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>], dim_last: bool) {
     let widths: Vec<usize> = (0..headers.len())
         .map(|i| {
             rows.iter()
@@ -110,8 +121,25 @@ fn table(headers: &[&str], rows: &[Vec<String>]) {
         line(headers.iter().map(|h| (*h).to_owned()).collect()).bold()
     );
     for row in rows {
-        anstream::println!("{}", line(row.clone()));
+        match row.split_last() {
+            Some((last, rest)) if dim_last && !last.is_empty() => {
+                // Pad every column before it, even empty ones, so it lines up.
+                let padded: Vec<String> = rest
+                    .iter()
+                    .zip(&widths)
+                    .map(|(c, w)| format!("{c:<w$}"))
+                    .collect();
+                anstream::println!("{}  {}", padded.join("  "), last.dimmed());
+            }
+            _ => anstream::println!("{}", line(row.clone())),
+        }
     }
+}
+
+/// Prints `value` as pretty JSON on stdout: what `--json` shows.
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    anstream::println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
 }
 
 /// `2026-12-02 17:50`, local time.
