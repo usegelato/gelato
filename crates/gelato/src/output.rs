@@ -8,9 +8,9 @@
 
 use std::fmt::Display;
 use std::io::Write as _;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use owo_colors::OwoColorize;
@@ -159,7 +159,10 @@ pub fn error(err: &anyhow::Error) {
 }
 
 /// Asks a yes/no question on the terminal; anything but `y` is no. Bars pause meanwhile.
+/// Apps install in parallel: one question at a time.
 pub fn confirm(question: &str) -> std::io::Result<bool> {
+    static ASKING: Mutex<()> = Mutex::new(());
+    let _asking = ASKING.lock().unwrap_or_else(PoisonError::into_inner);
     BARS.suspend(|| {
         eprint!("{question} [y/N] ");
         std::io::stderr().flush()?;
@@ -200,30 +203,55 @@ pub fn set_total(bar: &ProgressBar, total: u64) {
 
 /// The line that shows what's happening to one app: `⠙ git 2.47.1 extracting dl.7z`. It
 /// disappears when dropped; the summary that follows says what was done.
+///
+/// With `--verbose`, each step's time is printed when the next one starts, and the app's total
+/// when it's dropped: `git 2.47.1: extracting dl.7z 4.21s`, which shows where installs spend it.
 pub struct Activity {
     bar: ProgressBar,
     counting: AtomicBool,
+    label: String,
+    started: Instant,
+    current: Mutex<Option<(String, Instant)>>,
 }
 
 pub fn activity(label: impl Display) -> Activity {
+    let label = label.to_string();
     let bar = BARS.add(ProgressBar::new_spinner());
     bar.set_style(step_style());
-    bar.set_prefix(label.to_string());
+    bar.set_prefix(label.clone());
     bar.enable_steady_tick(TICK);
     Activity {
         bar,
         counting: AtomicBool::new(false),
+        label,
+        started: Instant::now(),
+        current: Mutex::new(None),
     }
 }
 
 impl Activity {
     /// Shows the current step.
     pub fn step(&self, step: impl Display) {
+        let step = step.to_string();
+        self.finish_step(Some(step.clone()));
         if self.counting.swap(false, Ordering::Relaxed) {
             self.bar.set_style(step_style());
             self.bar.unset_length();
         }
-        self.bar.set_message(step.to_string());
+        self.bar.set_message(step);
+    }
+
+    /// Ends the step being timed (printing its time with `--verbose`) and starts timing `next`.
+    fn finish_step(&self, next: Option<String>) {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((step, since)) = current.take() {
+            detail(format_args!(
+                "{}: {step} {}",
+                self.label,
+                format_duration(since.elapsed())
+            ));
+        }
+        *current = next.map(|step| (step, Instant::now()));
     }
 
     /// Shows progress through the current step's `total` items, such as files extracted.
@@ -241,6 +269,12 @@ impl Activity {
 
 impl Drop for Activity {
     fn drop(&mut self) {
+        self.finish_step(None);
+        detail(format_args!(
+            "{}: done in {}",
+            self.label,
+            format_duration(self.started.elapsed())
+        ));
         self.bar.finish_and_clear();
     }
 }
@@ -254,6 +288,12 @@ const BAR: &str = "──";
 
 fn style(template: &str) -> ProgressStyle {
     ProgressStyle::with_template(template).expect("valid template")
+}
+
+/// `4.21s` or `350ms`.
+#[must_use]
+pub fn duration(d: Duration) -> String {
+    format_duration(d)
 }
 
 fn format_duration(d: Duration) -> String {

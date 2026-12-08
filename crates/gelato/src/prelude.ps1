@@ -201,10 +201,21 @@ function Expand-MsiArchive {
         $DestinationPath = "$DestinationPath\_tmp"
     }
     $LogPath = "$(Split-Path $Path)\msi.log"
-    $ArgList = @('/a', "`"$Path`"", '/qn', "TARGETDIR=`"$DestinationPath\SourceDir`"", '/lwe', "`"$LogPath`"")
-    if ($Switches) { $ArgList += (-split $Switches) }
-    if (!(Invoke-ExternalCommand 'msiexec.exe' $ArgList)) {
-        abort "Failed to extract files from $Path.`nLog file:`n  $(friendly_path $LogPath)"
+    # gelato unpacks it natively when it can (msiexec takes seconds and runs one at a time);
+    # extra msiexec switches need msiexec.
+    $native = $false
+    if (!$Switches) {
+        & $env:GELATO_EXE expand-msi $Path "$DestinationPath\SourceDir" 2>&1 | Out-Null
+        $native = $LASTEXITCODE -eq 0
+        if (!$native -and (Test-Path "$DestinationPath\SourceDir")) { Remove-Item "$DestinationPath\SourceDir" -Recurse -Force }
+    }
+    if (!$native) {
+        $ArgList = @('/a', "`"$Path`"", '/qn', "TARGETDIR=`"$DestinationPath\SourceDir`"", '/lwe', "`"$LogPath`"")
+        if ($Switches) { $ArgList += (-split $Switches) }
+        $ok = Use-Lock 'Local\gelato-msiexec' { Invoke-ExternalCommand 'msiexec.exe' $ArgList }
+        if (!$ok) {
+            abort "Failed to extract files from $Path.`nLog file:`n  $(friendly_path $LogPath)"
+        }
     }
     if ($ExtractDir -and (Test-Path "$DestinationPath\SourceDir")) {
         movedir "$DestinationPath\SourceDir\$ExtractDir" $OriDestinationPath | Out-Null
@@ -297,10 +308,25 @@ function Expand-DarkArchive {
     if ($Removal) { Remove-Item $Path -Force }
 }
 
-# Environment variables (user scope).
+# Environment variables (user scope). Changes hold gelato's environment mutex (env.rs): apps
+# install in parallel, and two read-change-writes of PATH at once would lose one.
+# The bodies run dot-sourced, so they see their caller's variables: these helpers' own names
+# start with `__gelato` so as not to hide one (such as `$Name` in Set-EnvVar).
+function Use-EnvLock([scriptblock] $__gelatoBody) { Use-Lock 'Local\gelato-environment' $__gelatoBody }
+function Use-Lock([string] $__gelatoLock, [scriptblock] $__gelatoBody) {
+    $__gelatoMutex = [System.Threading.Mutex]::new($false, $__gelatoLock)
+    try { [void] $__gelatoMutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+    try { . $__gelatoBody } finally { $__gelatoMutex.ReleaseMutex(); $__gelatoMutex.Dispose() }
+}
+# HKCU\Environment, or the key tests point GELATO_TEST_ENV_KEY at (as env.rs does).
+function Get-EnvKey([switch] $Writable) {
+    $name = if ($env:GELATO_TEST_ENV_KEY) { $env:GELATO_TEST_ENV_KEY } else { 'Environment' }
+    if ($Writable) { (Get-Item -Path 'HKCU:').CreateSubKey($name) } else { (Get-Item -Path 'HKCU:').OpenSubKey($name) }
+}
 function Get-EnvVar {
     param([string] $Name, [switch] $Global)
-    $key = (Get-Item -Path 'HKCU:').OpenSubKey('Environment')
+    $key = Get-EnvKey
+    if (!$key) { return $null }
     $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 }
 function Publish-EnvVar {
@@ -315,16 +341,18 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 }
 function Set-EnvVar {
     param([string] $Name, [string] $Value, [switch] $Global)
-    $key = (Get-Item -Path 'HKCU:').OpenSubKey('Environment', $true)
-    if ($null -eq $Value -or $Value -eq '') {
-        if ($key.GetValue($Name)) { $key.DeleteValue($Name) }
-    } else {
-        $kind = if ($Value.Contains('%')) { [Microsoft.Win32.RegistryValueKind]::ExpandString }
-        elseif ($key.GetValue($Name)) { $key.GetValueKind($Name) }
-        else { [Microsoft.Win32.RegistryValueKind]::String }
-        $key.SetValue($Name, $Value, $kind)
+    Use-EnvLock {
+        $key = Get-EnvKey -Writable
+        if ($null -eq $Value -or $Value -eq '') {
+            if ($key.GetValue($Name)) { $key.DeleteValue($Name) }
+        } else {
+            $kind = if ($Value.Contains('%')) { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+            elseif ($key.GetValue($Name)) { $key.GetValueKind($Name) }
+            else { [Microsoft.Win32.RegistryValueKind]::String }
+            $key.SetValue($Name, $Value, $kind)
+        }
     }
-    Publish-EnvVar
+    if (!$env:GELATO_TEST_ENV_KEY) { Publish-EnvVar }
 }
 function Split-PathLikeEnvVar {
     param([string[]] $Pattern, [string] $Path)
@@ -340,15 +368,20 @@ function Split-PathLikeEnvVar {
 }
 function Add-Path {
     param([string[]] $Path, [string] $TargetEnvVar = 'PATH', [switch] $Global, [switch] $Force, [switch] $Quiet)
-    $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar)
-    if (!$inPath -or $Force) { Set-EnvVar -Name $TargetEnvVar -Value ((@($Path) + $strippedPath) -join ';') }
+    Use-EnvLock {
+        $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar)
+        if (!$inPath -or $Force) { Set-EnvVar -Name $TargetEnvVar -Value ((@($Path) + $strippedPath) -join ';') }
+    }
     $inPath, $strippedPath = Split-PathLikeEnvVar $Path $env:PATH
     if (!$inPath -or $Force) { $env:PATH = (@($Path) + $strippedPath) -join ';' }
 }
 function Remove-Path {
     param([string[]] $Path, [string] $TargetEnvVar = 'PATH', [switch] $Global, [switch] $Quiet, [switch] $PassThru)
-    $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar)
-    if ($inPath) { Set-EnvVar -Name $TargetEnvVar -Value $strippedPath }
+    $inPath = Use-EnvLock {
+        $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar)
+        if ($inPath) { Set-EnvVar -Name $TargetEnvVar -Value $strippedPath }
+        $inPath
+    }
     $inSessionPath, $strippedPath = Split-PathLikeEnvVar $Path $env:PATH
     if ($inSessionPath) { $env:PATH = $strippedPath }
     if ($PassThru) { return $inPath }

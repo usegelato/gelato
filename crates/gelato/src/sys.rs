@@ -6,7 +6,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
@@ -15,7 +17,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CreateMutexW, INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, ReleaseMutex, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, IsUserAnAdmin, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -36,6 +39,43 @@ pub fn broadcast_environment_change() {
             5000,
             None,
         );
+    }
+}
+
+/// A named mutex held until dropped: shared with other processes (gelato's manifest scripts take
+/// the same one), and re-entrant on the thread that holds it, like every Windows mutex.
+/// Not `Send`: only the thread that took a mutex can release it.
+pub struct NamedLock(HANDLE);
+
+impl NamedLock {
+    /// Waits for the mutex `name` (such as `Local\gelato-environment`), creating it if needed.
+    /// One abandoned by a process that died holding it is taken over.
+    pub fn acquire(name: &str) -> Result<Self> {
+        // SAFETY: the name is a valid NUL-terminated wide string for the call's duration; the
+        // handle is closed by `Drop`.
+        let handle = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }
+            .with_context(|| format!("can't create the lock {name}"))?;
+        // SAFETY: `handle` is a valid mutex handle owned by this guard.
+        let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+            // SAFETY: closing the handle this function opened.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            anyhow::bail!("can't take the lock {name}");
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        // SAFETY: this thread owns the mutex (taken in `acquire`); the handle is valid until
+        // closed here.
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
     }
 }
 
