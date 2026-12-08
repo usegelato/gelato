@@ -238,11 +238,20 @@ foreach ($bench in $benchmarks) {
         } else {
             $hyperfine += '--warmup', '1'
         }
+        # The timed runs' output goes to a file (for both tools alike), to read when a check fails.
+        $outFile = Join-Path $Out "$($bench.name)-$name.log"
+        $hyperfine += '--output', (ConvertTo-Slash $outFile)
         hyperfine @hyperfine $command
         if ($LASTEXITCODE -ne 0) { throw "hyperfine failed for $name $($bench.args)" }
         # The timed command has to have done its job, or the time means nothing.
-        if ($bench.name -eq 'install') { Assert-State $name 'installed' }
-        if ($bench.name -eq 'uninstall') { Assert-State $name 'clean' }
+        try {
+            if ($bench.name -eq 'install') { Assert-State $name 'installed' }
+            if ($bench.name -eq 'uninstall') { Assert-State $name 'clean' }
+        } catch {
+            Write-Host "--- output of the timed runs ($outFile):"
+            Get-Content $outFile -Tail 60 -ErrorAction SilentlyContinue
+            throw
+        }
         Write-Host '::endgroup::'
     }
 }
