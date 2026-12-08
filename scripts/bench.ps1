@@ -32,6 +32,19 @@ function Get-ToolExe([string] $Name) {
     Join-Path (Get-Root $Name) "shims\$shim"
 }
 
+function ConvertTo-Slash([string] $Path) { $Path.Replace('\', '/') }
+
+# What hyperfine times. Gelato: its shim, as users run it. Scoop: what its scoop.cmd shim starts on
+# a machine without PowerShell 7, Windows PowerShell running scoop.ps1 (minus cmd.exe's own start).
+function Get-BenchCommand([string] $Name) {
+    if ($Name -eq 'scoop') {
+        $script = ConvertTo-Slash (Join-Path (Get-Root scoop) 'apps\scoop\current\bin\scoop.ps1')
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script"
+    } else {
+        ConvertTo-Slash (Get-ToolExe gelato)
+    }
+}
+
 # Points SCOOP and SCOOP_CACHE (both tools read them) at the tool's own folders.
 function Use-Tool([string] $Name) {
     $env:SCOOP = Get-Root $Name
@@ -122,20 +135,20 @@ foreach ($bench in $benchmarks) {
     foreach ($name in $tools) {
         Write-Host "::group::$name $($bench.args)"
         Use-Tool $name
+        # No shell (-N): hyperfine splits commands like a POSIX shell, so paths use forward slashes.
         $hyperfine = @(
-            # cmd by full path: scoop's shim is a .cmd, which needs a shell to run.
-            '--shell', $env:ComSpec,
+            '-N',
             '--runs', $bench.runs,
             '--export-json', (Join-Path $Out "$($bench.name)-$name.json"),
             '--command-name', "$name $($bench.args)"
         )
         if ($bench.prepare) {
-            $hyperfine += '--prepare', ("pwsh -NoProfile -File $PSCommandPath " +
+            $hyperfine += '--prepare', ("pwsh -NoProfile -File $(ConvertTo-Slash $PSCommandPath) " +
                 "-Prepare $($bench.prepare) -Tool $name -Apps $($Apps -join ',')")
         } else {
             $hyperfine += '--warmup', '1'
         }
-        hyperfine @hyperfine "$(Get-ToolExe $name) $($bench.args)"
+        hyperfine @hyperfine "$(Get-BenchCommand $name) $($bench.args)"
         if ($LASTEXITCODE -ne 0) { throw "hyperfine failed for $name $($bench.args)" }
         Write-Host '::endgroup::'
     }
