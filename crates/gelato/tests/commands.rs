@@ -176,6 +176,87 @@ fn dependencies_install_first() {
     assert!(world.current("lib").join("lib.txt").is_file());
 }
 
+/// Apps installed only as dependencies go when the last app that needs them goes, with
+/// `uninstall`, or with `cleanup *` when an update stopped needing them.
+#[test]
+fn dependencies_go_when_nothing_needs_them_anymore() {
+    let world = World::new();
+    let simple = |app: &str, depends: &[&str]| {
+        let (url, hash) = world.serve(&format!("/{app}.zip"), zip(&[("x.txt", app.as_bytes())]));
+        world.manifest(
+            "local",
+            app,
+            &json!({ "version": "1", "url": url, "hash": hash, "depends": depends }),
+        );
+    };
+    simple("base", &[]);
+    simple("lib", &["base"]);
+    simple("one", &["local/lib"]);
+    simple("two", &["lib"]);
+    world.ok(&["install", "one", "two"]);
+    let list = world.ok(&["list"]).stdout;
+    let lib_line = list.lines().find(|l| l.starts_with("lib")).unwrap();
+    assert!(lib_line.contains("Dependency"), "{list}");
+
+    let run = world.ok(&["uninstall", "lib"]);
+    assert!(
+        run.stderr.contains("'lib' is needed by 'one', 'two'"),
+        "{run}"
+    );
+    world.ok(&["install", "lib"]);
+    assert!(
+        !world
+            .ok(&["list"])
+            .stdout
+            .lines()
+            .any(|l| l.starts_with("lib") && l.contains("Dependency"))
+    );
+    world.ok(&["uninstall", "lib"]);
+    world.ok(&["uninstall", "one", "two"]);
+    assert!(!world.apps().join("base").exists(), "base went with lib");
+
+    // Needed by another app: it stays until that one goes, then takes its own along.
+    world.ok(&["install", "one", "two"]);
+    let run = world.ok(&["uninstall", "one"]);
+    assert!(!run.stderr.contains("- lib"), "{run}");
+    let run = world.ok(&["uninstall", "two"]);
+    assert!(
+        run.stderr.contains("- lib") && run.stderr.contains("- base"),
+        "{run}"
+    );
+    assert!(run.stderr.contains("Uninstalled 3 apps"), "{run}");
+
+    // Asked for by name: it stays.
+    world.ok(&["install", "one"]);
+    let run = world.ok(&["install", "lib"]);
+    assert!(
+        run.stderr.contains("now stays until you uninstall it"),
+        "{run}"
+    );
+    let run = world.ok(&["uninstall", "one"]);
+    assert!(!run.stderr.contains("- lib"), "{run}");
+    world.ok(&["uninstall", "lib"]);
+
+    // An update that drops a dependency leaves it for `cleanup *`.
+    world.ok(&["install", "two"]);
+    let (url, hash) = world.serve("/two2.zip", zip(&[("x.txt", b"two 2")]));
+    world.manifest(
+        "local",
+        "two",
+        &json!({ "version": "2", "url": url, "hash": hash }),
+    );
+    world.ok(&["update", "two"]);
+    assert!(world.current("lib").is_dir());
+    let run = world.ok(&["cleanup", "*"]);
+    assert!(
+        run.stderr
+            .contains("Uninstalled 2 dependencies nothing needs anymore"),
+        "{run}"
+    );
+    assert!(!world.apps().join("lib").exists());
+    assert!(world.current("two").is_dir());
+}
+
 #[test]
 fn config_reads_writes_and_removes() {
     let world = World::new();

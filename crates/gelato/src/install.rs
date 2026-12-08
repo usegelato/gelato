@@ -47,6 +47,8 @@ pub struct Task {
     pub found: Found,
     pub arch: Arch,
     pub previous: Option<Installed>,
+    /// Planned only because another planned app needs it.
+    pub dependency: bool,
 }
 
 impl Task {
@@ -60,7 +62,18 @@ pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<V
     let mut planner = Planner::new(ctx, options);
     for query in queries {
         let found = lookup::find(ctx, query)?;
-        if let Some(installed) = Installed::read(&ctx.layout, &found.name)? {
+        if let Some(mut installed) = Installed::read(&ctx.layout, &found.name)? {
+            if installed.info.dependency {
+                // Asked for by name: it stays when the apps that needed it go.
+                installed.info.dependency = false;
+                installed.save_info()?;
+                output::info(format!(
+                    "'{}' {} was installed as a dependency; it now stays until you uninstall it",
+                    installed.name,
+                    installed.version()
+                ));
+                continue;
+            }
             output::warn(format!(
                 "'{}' ({}) is already installed; use `gelato update {}` to update it",
                 installed.name,
@@ -69,7 +82,7 @@ pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<V
             ));
             continue;
         }
-        planner.add(found, None)?;
+        planner.add(found, None, false)?;
     }
     Ok(planner.tasks)
 }
@@ -97,7 +110,7 @@ impl<'a> Planner<'a> {
     /// Plans an update of an installed app (plus any dependencies it now lacks). On error, the
     /// dependencies planned before it stay planned.
     pub fn update(&mut self, previous: Installed, found: Found) -> Result<()> {
-        self.add(found, Some(previous))
+        self.add(found, Some(previous), false)
     }
 
     #[must_use]
@@ -105,7 +118,7 @@ impl<'a> Planner<'a> {
         self.tasks
     }
 
-    fn add(&mut self, found: Found, previous: Option<Installed>) -> Result<()> {
+    fn add(&mut self, found: Found, previous: Option<Installed>, dependency: bool) -> Result<()> {
         let key = found.name.to_ascii_lowercase();
         if self
             .tasks
@@ -140,6 +153,7 @@ impl<'a> Planner<'a> {
             found,
             arch,
             previous,
+            dependency,
         });
         Ok(())
     }
@@ -148,15 +162,51 @@ impl<'a> Planner<'a> {
         for dependency in dependencies(&self.ctx.layout, manifest, arch)? {
             let dep = lookup::find(self.ctx, &dependency)?;
             if Installed::read(&self.ctx.layout, &dep.name)?.is_none() {
-                self.add(dep, None)?;
+                self.add(dep, None, true)?;
             }
         }
         Ok(())
     }
 }
 
-/// `depends` plus the helper apps the manifest's archives and scripts need.
+/// The apps an installed app needs: its `depends` and the helpers its archives and scripts use,
+/// by name, lowercase.
+#[must_use]
+pub fn needs(app: &Installed) -> Vec<String> {
+    let arch = app.info.arch().unwrap_or_else(Arch::system);
+    let helpers = helpers(&app.manifest, arch).unwrap_or_default();
+    helpers
+        .into_iter()
+        .map(str::to_owned)
+        .chain(
+            app.manifest
+                .depends
+                .iter()
+                .map(|dep| lookup::Query::parse(dep).map_or_else(|_| dep.clone(), |q| q.name())),
+        )
+        .map(|name| name.to_ascii_lowercase())
+        .collect()
+}
+
+/// `depends` plus the helper apps the manifest's archives and scripts need and that aren't
+/// there yet.
 pub fn dependencies(layout: &Layout, manifest: &Manifest, arch: Arch) -> Result<Vec<String>> {
+    let installed_helpers = [Helper::SevenZip, Helper::Innounp, Helper::Dark]
+        .into_iter()
+        .filter(|h| h.path(layout).is_some())
+        .map(Helper::app)
+        .collect::<Vec<_>>();
+    let mut deps: Vec<String> = helpers(manifest, arch)?
+        .into_iter()
+        .filter(|h| !installed_helpers.contains(h))
+        .map(str::to_owned)
+        .collect();
+    deps.extend(manifest.depends.iter().cloned());
+    Ok(deps)
+}
+
+/// The helper apps (7zip, innounp, dark) the manifest's archives and scripts need.
+fn helpers(manifest: &Manifest, arch: Arch) -> Result<BTreeSet<&'static str>> {
     let fields = manifest.fields(arch);
     let scripts = fields.scripts();
     let mut helpers = BTreeSet::new();
@@ -179,18 +229,7 @@ pub fn dependencies(layout: &Layout, manifest: &Manifest, arch: Arch) -> Result<
             helpers.insert(helper.app());
         }
     }
-    let installed_helpers = [Helper::SevenZip, Helper::Innounp, Helper::Dark]
-        .into_iter()
-        .filter(|h| h.path(layout).is_some())
-        .map(Helper::app)
-        .collect::<Vec<_>>();
-    let mut deps: Vec<String> = helpers
-        .into_iter()
-        .filter(|h| !installed_helpers.contains(h))
-        .map(str::to_owned)
-        .collect();
-    deps.extend(manifest.depends.iter().cloned());
-    Ok(deps)
+    Ok(helpers)
 }
 
 /// Downloads everything, then installs or updates each task in order. A task that fails (in
@@ -467,6 +506,11 @@ fn apply(
     let integrated = integrate(ctx, task, &file_names, cmd, &activity).and_then(|()| {
         let previous_info = task.previous.as_ref().map_or_default(|p| p.info.clone());
         let info = InstallInfo {
+            // An update keeps whether the app was asked for.
+            dependency: task
+                .previous
+                .as_ref()
+                .map_or(task.dependency, |p| p.info.dependency),
             bucket: found.bucket.clone(),
             architecture: Some(task.arch.as_str().to_owned()),
             url: found.url.clone(),

@@ -12,13 +12,20 @@ pub fn run(ctx: &Ctx, query: Option<&str>) -> Result<()> {
         .filter(|app| pattern.as_ref().is_none_or(|p| p.is_match(&app.name)))
         .map(|app| {
             let updated = app.installed_at().map_or_default(super::format_time);
-            let info = if app.info.hold { "Held" } else { "" };
+            let mut info = Vec::new();
+            if app.info.hold {
+                info.push("Held");
+            }
+            if app.info.dependency {
+                info.push("Dependency");
+            }
+            let info = info.join(", ");
             vec![
                 app.name.clone(),
                 app.version().to_owned(),
                 app.source().to_owned(),
                 updated,
-                info.to_owned(),
+                info,
             ]
         })
         .collect();

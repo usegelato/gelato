@@ -69,6 +69,12 @@ update, uninstall and `reset`), gelato compares each file with its persisted cop
 a copy that is no longer linked is saved to `persist` if it is the newer one, and so are the
 files in a folder the app put where the junction was. `checkup` lists such paths.
 
+The receipt marks apps installed only as dependencies (`"dependency": true`; asking for one
+by name with `install` clears it). Uninstalling warns when apps that stay need one of the apps
+going, and then also uninstalls the dependencies the removed apps were the last to need, and
+in turn theirs. `cleanup *` removes any other dependency nothing needs, such as one an update
+dropped. Apps Scoop installed carry no mark and are never removed this way.
+
 An uninstall is all or nothing: before any uninstall step runs, `apps\<app>` is renamed into
 a trash folder and back, so a file in use stops it while everything is intact. Afterwards the
 folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.

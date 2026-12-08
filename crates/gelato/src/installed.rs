@@ -30,6 +30,9 @@ pub struct InstallInfo {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold: bool,
+    /// Installed only because other apps need it: it goes when none of them does anymore.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dependency: bool,
     /// SHA-256 of the manifest scripts the user approved (untrusted buckets only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approved_scripts: Option<String>,

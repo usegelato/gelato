@@ -10,7 +10,8 @@ It also fixes a few things that bug Scoop users:
 - An update replaces the app in place. The app's folder never changes, so pinned taskbar
   icons and shortcuts keep working, and there are no old versions to clean up.
 - Uninstalling removes everything the app added: shims, shortcuts, PATH entries, environment
-  variables and cached downloads. Your settings in `persist` stay unless you pass `--purge`.
+  variables, cached downloads and the dependencies it brought along that nothing else needs.
+  Your settings in `persist` stay unless you pass `--purge`.
 - Every download is checked against the hash in its manifest. Apps from buckets outside
   Scoop's known list show you their install scripts and ask before running them.
 

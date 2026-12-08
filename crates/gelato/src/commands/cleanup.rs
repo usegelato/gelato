@@ -46,6 +46,25 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, with_cache: bool) -> Result<()
     if with_cache {
         output::info(format!("Freed {} of downloads", human_size(freed)));
     }
+    if all || apps.iter().any(|a| a == "*") {
+        // Dependencies nothing needs anymore, such as one an app's update dropped.
+        let mut removed = Vec::new();
+        failed += super::install::remove_unneeded(ctx, None, &mut removed);
+        if !removed.is_empty() {
+            let noun = if removed.len() == 1 {
+                "dependency"
+            } else {
+                "dependencies"
+            };
+            output::summary(
+                format!("Uninstalled {} {noun} nothing needs anymore", removed.len()),
+                start.elapsed(),
+            );
+            for app in &removed {
+                output::change(&output::Change::Removed, &app.name, app.version());
+            }
+        }
+    }
     if failed > 0 {
         bail!("{} failed", output::count(failed, "app"));
     }
