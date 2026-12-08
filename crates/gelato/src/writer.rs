@@ -37,6 +37,17 @@ struct Queue {
     error: Option<anyhow::Error>,
 }
 
+/// Tells the workers nothing more is coming, also when the producer panics: otherwise they
+/// would wait forever, and the scope with them.
+struct Close<'a>(&'a Writers);
+
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        self.0.lock().closed = true;
+        self.0.work.notify_all();
+    }
+}
+
 /// Runs `produce` with a pool of writers; returns once every file is written. The first error,
 /// the producer's or a writer's, wins.
 pub fn with_writers<T>(produce: impl FnOnce(&Writers) -> Result<T>) -> Result<T> {
@@ -50,10 +61,8 @@ pub fn with_writers<T>(produce: impl FnOnce(&Writers) -> Result<T>) -> Result<T>
         for _ in 0..WORKERS {
             scope.spawn(|| writers.work());
         }
-        let produced = produce(&writers);
-        writers.lock().closed = true;
-        writers.work.notify_all();
-        produced
+        let _close = Close(&writers);
+        produce(&writers)
     });
     let error = writers.lock().error.take();
     match (produced, error) {

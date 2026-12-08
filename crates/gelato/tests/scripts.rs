@@ -228,3 +228,45 @@ fn scripts_can_use_their_buckets_scripts_folder() {
     world.ok(&["install", "s"]);
     assert!(world.current("s").join("helped.txt").is_file());
 }
+
+#[test]
+fn scripts_change_the_environment_they_name() {
+    // Scoop's helpers run under gelato's environment lock; they must still write the variable
+    // the script names, not one named after the lock.
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let manifest = app_with_scripts(
+        &world,
+        "1",
+        &json!({
+            "post_install": [
+                "Add-Path -Path \"$dir\\tools\"",
+                "Set-EnvVar -Name GELATO_SCRIPT_TEST -Value set",
+                "env GELATO_SCRIPT_TEST2 $false two",
+            ],
+            "pre_uninstall": "Remove-Path -Path \"$dir\\tools\"",
+        }),
+    );
+    world.manifest("local", "s", &manifest);
+    world.ok(&["install", "s"]);
+    let tools = world.current("s").join("tools").display().to_string();
+    assert!(
+        world
+            .path_entries()
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&tools)),
+        "{:?}",
+        world.path_entries()
+    );
+    assert_eq!(world.env_var("GELATO_SCRIPT_TEST").as_deref(), Some("set"));
+    assert_eq!(world.env_var("GELATO_SCRIPT_TEST2").as_deref(), Some("two"));
+    assert_eq!(world.env_var(r"Local\gelato-environment"), None);
+
+    world.ok(&["uninstall", "s"]);
+    assert!(
+        !world
+            .path_entries()
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&tools))
+    );
+}

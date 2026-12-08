@@ -23,7 +23,8 @@ fn key() -> Result<Key> {
 /// parallel, two changes to PATH at once would otherwise lose one.
 pub const LOCK: &str = r"Local\gelato-environment";
 
-fn lock() -> Result<crate::sys::NamedLock> {
+/// Takes [LOCK]; hold it across a read and the change that depends on it.
+pub fn lock() -> Result<crate::sys::NamedLock> {
     crate::sys::NamedLock::acquire(LOCK)
 }
 

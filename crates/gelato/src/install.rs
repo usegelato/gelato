@@ -333,13 +333,28 @@ fn report_failure(ctx: &Ctx, task: &Task, applied: Result<()>) -> bool {
     false
 }
 
-/// For each task, the earlier tasks it must wait for: the apps it depends on or whose helper
-/// (7zip, innounp, dark) it uses, when they are installed or updated in the same run. The
-/// planner puts those first, so only earlier tasks count.
+/// For each task, the earlier tasks it must wait for, as installing one after the other would:
+/// - the apps it depends on or whose helper (7zip, innounp, dark) it uses, when they are
+///   installed or updated in the same run (the planner puts those first);
+/// - apps that also run an installer or msiexec: Windows runs one installation at a time and
+///   fails the others (error 1618), and a script's `msiexec` takes none of gelato's locks;
+/// - apps that provide a command of the same name, so the one planned last owns it, as before.
 fn waits_for(tasks: &[&Task]) -> Vec<Vec<usize>> {
     let names: Vec<String> = tasks
         .iter()
         .map(|t| t.found.name.to_ascii_lowercase())
+        .collect();
+    let installs: Vec<bool> = tasks.iter().map(|t| uses_windows_installer(t)).collect();
+    let commands: Vec<BTreeSet<String>> = tasks
+        .iter()
+        .map(|t| {
+            t.fields()
+                .bins()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| b.name.to_lowercase())
+                .collect()
+        })
         .collect();
     tasks
         .iter()
@@ -358,9 +373,33 @@ fn waits_for(tasks: &[&Task]) -> Vec<Vec<usize>> {
                 )
                 .map(|n| n.to_ascii_lowercase())
                 .collect();
-            (0..i).filter(|&j| needs.contains(&names[j])).collect()
+            (0..i)
+                .filter(|&j| {
+                    needs.contains(&names[j])
+                        || (installs[i] && installs[j])
+                        || !commands[i].is_disjoint(&commands[j])
+                })
+                .collect()
         })
         .collect()
+}
+
+/// Whether installing (or, for an update, replacing) the app may start a Windows Installer
+/// installation: a real installer or uninstaller, or a script that calls msiexec.
+fn uses_windows_installer(task: &Task) -> bool {
+    let runs = |fields: &Fields| {
+        fields.installer.as_ref().is_some_and(|i| i.file.is_some())
+            || fields
+                .uninstaller
+                .as_ref()
+                .is_some_and(|i| i.file.is_some())
+            || fields.scripts().to_ascii_lowercase().contains("msiexec")
+    };
+    runs(&task.fields())
+        || task
+            .previous
+            .as_ref()
+            .is_some_and(|p| runs(&p.manifest.fields(p.info.arch().unwrap_or(task.arch))))
 }
 
 /// Runs `job` for each index, up to [`PARALLEL_INSTALLS`] at once, each only once the jobs it
@@ -409,7 +448,10 @@ fn run_in_parallel(after: &[Vec<usize>], job: impl Fn(usize) -> bool + Sync) -> 
                         }
                     };
                     drop(guard);
-                    let ok = job(i);
+                    // A panic fails this job (the panic message is already printed) instead of
+                    // leaving it running forever, with everything that waits for it.
+                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(i)))
+                        .unwrap_or(false);
                     states.lock().unwrap_or_else(PoisonError::into_inner)[i] = State::Finished(ok);
                     changed.notify_all();
                 }
@@ -1116,6 +1158,8 @@ fn run_installer(
         }
     }
     let _exclusive = exclusive();
+    // An installer may be (or start) Windows Installer: not alongside msiexec unpacking an MSI.
+    let _msiexec = sys::NamedLock::acquire(extract::MSIEXEC_LOCK)?;
     let status = script::run_showing_output(&mut command, &format!("{kind} for {}", app.name))
         .with_context(|| format!("can't run {}", program.display()))?;
     ensure!(status.success(), "{} failed ({status})", program.display());

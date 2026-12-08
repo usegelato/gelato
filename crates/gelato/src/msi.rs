@@ -54,23 +54,29 @@ pub fn extract(msi: &Path, target: &Path) -> Result<()> {
     let mut resolved = HashMap::new();
     let mut component_dirs = HashMap::new();
     for row in package.select_rows(msi::Select::table("Component"))? {
-        let (Some(component), Some(dir)) = (row["Component"].as_str(), row["Directory_"].as_str())
-        else {
+        let (Some(component), Some(dir)) = (
+            column(&row, "Component").as_str(),
+            column(&row, "Directory_").as_str(),
+        ) else {
             continue;
         };
         component_dirs.insert(component.to_owned(), dir.to_owned());
     }
 
-    // Each file's key (its name in the cabinet) and where it goes.
+    // Each file's key (its name in the cabinet) and where it goes. Two keys can land on one
+    // path (say a 32- and a 64-bit copy for different conditions); as msiexec, which copies in
+    // `Sequence` order, the last one stays, and only it is written, so no two writers race.
     let mut files: HashMap<String, PathBuf> = HashMap::new();
+    let mut by_path: HashMap<String, (i32, String)> = HashMap::new();
     for row in package.select_rows(msi::Select::table("File"))? {
-        let key = row["File"]
+        let sequence = column(&row, "Sequence").as_int().unwrap_or(0);
+        let key = column(&row, "File")
             .as_str()
             .context("a file without a key")?
             .to_owned();
-        let component = row["Component_"].as_str().unwrap_or_default();
-        let name = long_name(row["FileName"].as_str().unwrap_or_default());
-        let attributes = row["Attributes"].as_int().unwrap_or(0);
+        let component = column(&row, "Component_").as_str().unwrap_or_default();
+        let name = long_name(column(&row, "FileName").as_str().unwrap_or_default());
+        let attributes = column(&row, "Attributes").as_int().unwrap_or(0);
         let compressed = if attributes & FILE_NONCOMPRESSED != 0 {
             false
         } else {
@@ -83,12 +89,22 @@ pub fn extract(msi: &Path, target: &Path) -> Result<()> {
             .get(component)
             .with_context(|| format!("'{name}' belongs to the unknown component '{component}'"))?;
         let dir = resolve(&dirs, dir, &mut resolved, 0)?;
-        files.insert(key, safe_join(target, &join(&dir, &name))?);
+        let path = safe_join(target, &join(&dir, &name))?;
+        let lower = path.to_string_lossy().to_lowercase();
+        match by_path.get(&lower) {
+            Some((kept, _)) if *kept > sequence => continue,
+            Some((_, replaced)) => {
+                files.remove(&replaced.clone());
+            }
+            None => {}
+        }
+        by_path.insert(lower, (sequence, key.clone()));
+        files.insert(key, path);
     }
 
     let mut cabinets = Vec::new();
     for row in package.select_rows(msi::Select::table("Media"))? {
-        if let Some(cabinet) = row["Cabinet"].as_str().filter(|c| !c.is_empty()) {
+        if let Some(cabinet) = column(&row, "Cabinet").as_str().filter(|c| !c.is_empty()) {
             cabinets.push(cabinet.to_owned());
         }
     }
@@ -136,20 +152,30 @@ pub fn extract(msi: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A row's value in `name`, or null if the table lacks that column (indexing would panic).
+fn column<'r>(row: &'r msi::Row, name: &str) -> &'r msi::Value {
+    static NULL: msi::Value = msi::Value::Null;
+    if row.has_column(name) {
+        &row[name]
+    } else {
+        &NULL
+    }
+}
+
 /// The `Directory` table: each directory's parent and source name.
 fn directories(
     package: &mut msi::Package<File>,
 ) -> Result<HashMap<String, (Option<String>, String)>> {
     let mut dirs = HashMap::new();
     for row in package.select_rows(msi::Select::table("Directory"))? {
-        let Some(id) = row["Directory"].as_str() else {
+        let Some(id) = column(&row, "Directory").as_str() else {
             continue;
         };
-        let parent = row["Directory_Parent"]
+        let parent = column(&row, "Directory_Parent")
             .as_str()
             .filter(|p| !p.is_empty() && *p != id)
             .map(str::to_owned);
-        let default = row["DefaultDir"].as_str().unwrap_or(".");
+        let default = column(&row, "DefaultDir").as_str().unwrap_or(".");
         let source = default
             .split_once(':')
             .map_or(default, |(_, source)| source);

@@ -310,15 +310,23 @@ function Expand-DarkArchive {
 
 # Environment variables (user scope). Changes hold gelato's environment mutex (env.rs): apps
 # install in parallel, and two read-change-writes of PATH at once would lose one.
-function Use-EnvLock([scriptblock] $Body) { Use-Lock 'Local\gelato-environment' $Body }
-function Use-Lock([string] $Name, [scriptblock] $Body) {
-    $mutex = [System.Threading.Mutex]::new($false, $Name)
-    try { [void] $mutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
-    try { . $Body } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
+# The bodies run dot-sourced, so they see their caller's variables: these helpers' own names
+# start with `__gelato` so as not to hide one (such as `$Name` in Set-EnvVar).
+function Use-EnvLock([scriptblock] $__gelatoBody) { Use-Lock 'Local\gelato-environment' $__gelatoBody }
+function Use-Lock([string] $__gelatoLock, [scriptblock] $__gelatoBody) {
+    $__gelatoMutex = [System.Threading.Mutex]::new($false, $__gelatoLock)
+    try { [void] $__gelatoMutex.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+    try { . $__gelatoBody } finally { $__gelatoMutex.ReleaseMutex(); $__gelatoMutex.Dispose() }
+}
+# HKCU\Environment, or the key tests point GELATO_TEST_ENV_KEY at (as env.rs does).
+function Get-EnvKey([switch] $Writable) {
+    $name = if ($env:GELATO_TEST_ENV_KEY) { $env:GELATO_TEST_ENV_KEY } else { 'Environment' }
+    if ($Writable) { (Get-Item -Path 'HKCU:').CreateSubKey($name) } else { (Get-Item -Path 'HKCU:').OpenSubKey($name) }
 }
 function Get-EnvVar {
     param([string] $Name, [switch] $Global)
-    $key = (Get-Item -Path 'HKCU:').OpenSubKey('Environment')
+    $key = Get-EnvKey
+    if (!$key) { return $null }
     $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 }
 function Publish-EnvVar {
@@ -334,7 +342,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 function Set-EnvVar {
     param([string] $Name, [string] $Value, [switch] $Global)
     Use-EnvLock {
-        $key = (Get-Item -Path 'HKCU:').OpenSubKey('Environment', $true)
+        $key = Get-EnvKey -Writable
         if ($null -eq $Value -or $Value -eq '') {
             if ($key.GetValue($Name)) { $key.DeleteValue($Name) }
         } else {
@@ -344,7 +352,7 @@ function Set-EnvVar {
             $key.SetValue($Name, $Value, $kind)
         }
     }
-    Publish-EnvVar
+    if (!$env:GELATO_TEST_ENV_KEY) { Publish-EnvVar }
 }
 function Split-PathLikeEnvVar {
     param([string[]] $Pattern, [string] $Path)

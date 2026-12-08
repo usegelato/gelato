@@ -678,6 +678,8 @@ fn set_gui_subsystem(pe: &mut [u8]) {
 
 fn ensure_in_psmodulepath(modules: &Path) -> Result<()> {
     let dir = modules.display().to_string();
+    // Read and change under one hold of the lock, or another app's change could be lost.
+    let _lock = env::lock()?;
     let current = env::get("PSModulePath")?.unwrap_or_else(|| {
         let home = std::env::var("USERPROFILE").unwrap_or_default();
         format!(r"{home}\Documents\WindowsPowerShell\Modules")
