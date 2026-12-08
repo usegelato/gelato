@@ -49,6 +49,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::List { query } => list::run(&ctx, query.as_deref()),
         Command::Prefix { app } => query::prefix(&ctx, &app),
         Command::Reset { apps } => reset::run(&ctx, &apps),
+        Command::Rollback { apps } => update::rollback(&ctx, &apps),
         Command::Search { query } => search::run(&ctx, query.as_deref()),
         Command::Setup => setup::run(&ctx),
         Command::Shim(command) => shim::run(&ctx, command),

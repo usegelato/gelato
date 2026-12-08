@@ -13,6 +13,8 @@ use crate::manifest::{Arch, Manifest, validate_name};
 
 pub const MANIFEST_FILE: &str = "scoop-manifest.json";
 pub const INFO_FILE: &str = "scoop-install.json";
+/// The version an update replaced, for `rollback`.
+pub const PREVIOUS_FILE: &str = "gelato-previous.json";
 const LEGACY_MANIFEST_FILE: &str = "manifest.json";
 const LEGACY_INFO_FILE: &str = "install.json";
 
@@ -42,6 +44,20 @@ impl InstallInfo {
         self.architecture
             .as_deref()
             .and_then(|a| Arch::parse(a).ok())
+    }
+}
+
+/// `gelato-previous.json`: the manifest and receipt of the version the last update replaced.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Previous {
+    pub manifest: Value,
+    pub install: InstallInfo,
+}
+
+impl Previous {
+    #[must_use]
+    pub fn version(&self) -> Option<&str> {
+        self.manifest.get("version")?.as_str()
     }
 }
 
@@ -142,6 +158,24 @@ impl Installed {
     pub fn save_info(&self) -> Result<()> {
         write_json(&self.dir.join(INFO_FILE), &self.info)
     }
+
+    /// The version the last update replaced, if gelato recorded one.
+    pub fn previous(&self) -> Result<Option<Previous>> {
+        read_previous(&self.dir)
+    }
+}
+
+/// Reads `gelato-previous.json` from an app's version folder.
+pub fn read_previous(dir: &Path) -> Result<Option<Previous>> {
+    let path = dir.join(PREVIOUS_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("can't read {}", path.display())),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .with_context(|| format!("invalid {}", path.display()))
 }
 
 /// Names of directories under `apps`, except Scoop's and gelato's own.

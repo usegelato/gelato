@@ -29,7 +29,11 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, with_cache: bool) -> Result<()
             output::error(&err.context(format!("couldn't clean up '{}'", app.name)));
         }
         if with_cache {
-            freed += cache::prune_from(&cached, &app.name, Some(app.version()))?;
+            // The previous version's downloads stay for `rollback`.
+            let previous = app.previous().ok().flatten();
+            let mut keep = vec![app.version()];
+            keep.extend(previous.as_ref().and_then(|p| p.version()));
+            freed += cache::prune_from(&cached, &app.name, &keep)?;
         }
     }
     output::summary(

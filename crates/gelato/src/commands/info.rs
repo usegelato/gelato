@@ -43,6 +43,21 @@ pub fn run(ctx: &Ctx, query: &str) -> Result<()> {
                 state.push_str(" (held)");
             }
             rows.push(("Installed", state));
+            if let Some(previous) = app
+                .previous()
+                .ok()
+                .flatten()
+                .as_ref()
+                .and_then(|p| p.version())
+            {
+                rows.push((
+                    "Previous",
+                    format!(
+                        "{previous} (`gelato rollback {}` goes back to it)",
+                        app.name
+                    ),
+                ));
+            }
             if output::verbose() {
                 rows.push(("Path", app.dir.display().to_string()));
             }

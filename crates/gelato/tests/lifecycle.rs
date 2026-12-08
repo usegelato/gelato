@@ -126,15 +126,67 @@ fn update_replaces_in_place_and_keeps_persisted_data() {
     let cache = World::names(&world.root.join("cache"));
     assert_eq!(
         cache.len(),
-        1,
-        "only the new version stays cached: {cache:?}"
+        2,
+        "the new version and the one it replaced stay cached: {cache:?}"
     );
-    assert!(cache[0].starts_with("demo#2.0#"));
+    assert!(cache[0].starts_with("demo#1.0#"));
+    assert!(cache[1].starts_with("demo#2.0#"));
 
     let run = world.ok(&["update", "demo"]);
     assert!(run.stderr.contains("'demo' 2.0 is up to date"), "{run}");
     let run = world.ok(&["update", "*"]);
     assert!(run.stderr.contains("Everything is up to date"), "{run}");
+}
+
+#[test]
+fn rollback_goes_back_to_the_replaced_version_and_holds_it() {
+    let world = World::new();
+    world.manifest("local", "demo", &demo_app(&world, "1.0"));
+    world.ok(&["install", "demo"]);
+    let run = world.fails(&["rollback", "demo"]);
+    assert!(run.stderr.contains("no earlier version"), "{run}");
+
+    world.manifest("local", "demo", &demo_app(&world, "2.0"));
+    world.ok(&["update", "demo"]);
+    std::fs::write(world.root.join(r"persist\demo\data\settings.ini"), "mine").unwrap();
+    let info = world.ok(&["info", "demo"]);
+    assert!(info.stdout.contains("gelato rollback demo"), "{info}");
+
+    // The old download comes from the cache: the server's copy has changed meanwhile.
+    world
+        .server
+        .put("/demo-1.0.zip", b"replaced upstream".to_vec());
+    let run = world.ok(&["rollback", "demo"]);
+    assert!(run.stderr.contains("Rolled back 1 app"), "{run}");
+    assert!(run.stderr.contains("~ demo 2.0 -> 1.0"), "{run}");
+    assert!(run.stderr.contains("held at 1.0"), "{run}");
+    assert_eq!(run_cmd(&world.shims().join("demo.cmd")), "demo 1.0 x");
+    let settings = world.current("demo").join(r"data\settings.ini");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "mine");
+    assert_eq!(World::names(&world.apps().join("demo")), ["current"]);
+
+    // Held: `update *` leaves it alone.
+    world.ok(&["update", "*"]);
+    assert_eq!(run_cmd(&world.shims().join("demo.cmd")), "demo 1.0 x");
+
+    // A rollback is undone by another one.
+    let run = world.ok(&["rollback", "demo"]);
+    assert!(run.stderr.contains("~ demo 1.0 -> 2.0"), "{run}");
+    assert_eq!(run_cmd(&world.shims().join("demo.cmd")), "demo 2.0 x");
+
+    // Reinstalling the same version keeps the version to go back to, and so does cleanup.
+    world.ok(&["unhold", "demo"]);
+    world.ok(&["update", "demo", "--force"]);
+    world.ok(&["cleanup", "*", "--cache"]);
+    let cache = World::names(&world.root.join("cache"));
+    assert!(
+        cache.iter().any(|f| f.starts_with("demo#1.0#")),
+        "{cache:?}"
+    );
+    world.ok(&["rollback", "demo"]);
+    assert_eq!(run_cmd(&world.shims().join("demo.cmd")), "demo 1.0 x");
+
+    world.fails(&["rollback", "nope"]);
 }
 
 #[test]

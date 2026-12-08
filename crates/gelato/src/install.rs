@@ -22,7 +22,10 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::ctx::Ctx;
 use crate::download::{self, Request};
 use crate::extract::{self, Helper};
-use crate::installed::{INFO_FILE, InstallInfo, Installed, MANIFEST_FILE, write_json};
+use crate::installed::{
+    INFO_FILE, InstallInfo, Installed, MANIFEST_FILE, PREVIOUS_FILE, Previous, read_previous,
+    write_json,
+};
 use crate::layout::{BACKUP, Layout, STAGING};
 use crate::link::{self, App};
 use crate::lookup::{self, Found};
@@ -259,19 +262,27 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
         },
     );
 
-    let (updated, installed): (Vec<&Task>, Vec<&Task>) =
-        done.iter().partition(|t| t.previous.is_some());
-    if !installed.is_empty() {
-        output::summary(
-            format!("Installed {}", output::count(installed.len(), "app")),
-            start.elapsed(),
-        );
+    let (mut installed, mut updated, mut rolled_back) = (0, 0, 0);
+    for task in &done {
+        match &task.previous {
+            None => installed += 1,
+            Some(p) if crate::version::is_newer(p.version(), &task.found.manifest.version) => {
+                rolled_back += 1;
+            }
+            Some(_) => updated += 1,
+        }
     }
-    if !updated.is_empty() {
-        output::summary(
-            format!("Updated {}", output::count(updated.len(), "app")),
-            start.elapsed(),
-        );
+    for (verb, count) in [
+        ("Installed", installed),
+        ("Updated", updated),
+        ("Rolled back", rolled_back),
+    ] {
+        if count > 0 {
+            output::summary(
+                format!("{verb} {}", output::count(count, "app")),
+                start.elapsed(),
+            );
+        }
     }
     for task in &done {
         let version = &task.found.manifest.version;
@@ -457,23 +468,53 @@ fn apply(
             ..previous_info
         };
         std::fs::write(current.join(MANIFEST_FILE), &found.json)?;
-        write_json(&current.join(INFO_FILE), &info)
+        write_json(&current.join(INFO_FILE), &info)?;
+        record_previous(task, &app_dir.join(BACKUP), &current)
     });
-    if let Err(err) = integrated {
-        return Err(roll_back(ctx, task, err));
-    }
+    let kept_version = match integrated {
+        Ok(version) => version,
+        Err(err) => return Err(roll_back(ctx, task, err)),
+    };
 
-    // 5. Tidy up: the old version, Scoop's version folders, outdated downloads.
+    // 5. Tidy up: the old version, Scoop's version folders, downloads of other versions than
+    // this one and the one `rollback` goes back to.
     if task.previous.is_some() {
         activity.step("removing the old version");
     }
     remove_all_but_current(&app_dir)?;
-    cache::prune(
-        &layout.cache,
-        name,
-        options.use_cache.then_some(found.manifest.version.as_str()),
-    )?;
+    let mut keep: Vec<&str> = kept_version.iter().map(String::as_str).collect();
+    if options.use_cache {
+        keep.push(&found.manifest.version);
+    }
+    cache::prune(&layout.cache, name, &keep)?;
     Ok(())
+}
+
+/// Records the version an update replaced in `current`, for `rollback`. Reinstalling the same
+/// version keeps the record that version had. Returns the recorded version.
+fn record_previous(task: &Task, backup: &Path, current: &Path) -> Result<Option<String>> {
+    let Some(replaced) = &task.previous else {
+        return Ok(None);
+    };
+    let record = if replaced.version() == task.found.manifest.version {
+        match read_previous(backup) {
+            Ok(record) => record,
+            Err(err) => {
+                output::warn(format!("{err:#}"));
+                None
+            }
+        }
+    } else {
+        Some(Previous {
+            manifest: serde_json::from_str(replaced.json.trim_start_matches('\u{feff}'))?,
+            install: replaced.info.clone(),
+        })
+    };
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    write_json(&current.join(PREVIOUS_FILE), &record)?;
+    Ok(record.version().map(str::to_owned))
 }
 
 /// Moves `.new` into place as `current`, the old version (if any) to `.old`. On failure the old
@@ -672,7 +713,7 @@ pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool, yes: bool) -> Result<(
         }
         purge_leftovers(layout, app, arch, yes)?;
     }
-    cache::prune(&layout.cache, &app.name, None)?;
+    cache::prune(&layout.cache, &app.name, &[])?;
     Ok(())
 }
 

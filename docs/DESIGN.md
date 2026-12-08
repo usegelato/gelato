@@ -10,6 +10,7 @@ same root (`$env:SCOOP`, the `root_path` config, or `~\scoop`) and config file, 
   apps\<app>\current\       real directory, the only version installed
     scoop-manifest.json     the manifest it was installed from
     scoop-install.json      bucket or URL, architecture, hold, approved script digest
+    gelato-previous.json    manifest and receipt of the version the last update replaced
   buckets\<name>\           git repositories (gelato's are bare and shallow)
   cache\                    downloads, named as Scoop names them: <app>#<version>#<url hash><ext>
   persist\<app>\            data kept across updates
@@ -31,6 +32,12 @@ download all + verify hashes → extract into apps\<app>\.new
 → pre_install, installer, persist, shims, shortcuts, psmodule, env, post_install
 → write receipts → delete everything in apps\<app> but current → prune the app's cache
 ```
+
+An update records the version it replaced in `gelato-previous.json`, and its downloads stay in
+the cache (`cleanup --cache` keeps them too). `rollback` installs that version through the same
+transaction, from the cache when the files are there, and holds the app so `update *` doesn't
+undo it. That covers what `app@version` is mostly wanted for without keeping version folders;
+a second `rollback` goes forward again.
 
 Each app is its own transaction: when one fails (planning, download, install), the others
 still go ahead, and the command fails at the end.

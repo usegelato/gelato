@@ -119,6 +119,12 @@ pub enum Command {
         apps: Vec<String>,
     },
 
+    /// Go back to the version an app had before its last update, and hold it there
+    Rollback {
+        #[arg(required = true)]
+        apps: Vec<String>,
+    },
+
     /// Search available apps
     Search { query: Option<String> },
 

@@ -1,11 +1,13 @@
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::bucket::Bucket;
 use crate::ctx::Ctx;
 use crate::install::{self, Options};
+use crate::installed::Installed;
 use crate::lookup;
+use crate::manifest::Manifest;
 use crate::output;
 use crate::selfupdate;
 use crate::version;
@@ -68,6 +70,80 @@ pub fn run(ctx: &Ctx, apps: &[String], all: bool, force: bool, options: Options)
         );
     }
     Ok(())
+}
+
+/// `rollback`: puts back the version each app's last update replaced, from the cache when it
+/// is still there, then holds the app so that `update *` doesn't undo it.
+pub fn rollback(ctx: &Ctx, apps: &[String]) -> Result<()> {
+    let _lock = ctx.layout.lock()?;
+    let options = Options {
+        use_cache: true,
+        check_hash: true,
+        independent: false,
+        arch: None,
+    };
+    let mut planner = install::Planner::new(ctx, options);
+    let mut targets = Vec::new();
+    let mut unplanned = 0;
+    for name in apps {
+        let result = Installed::get(&ctx.layout, name).and_then(|app| {
+            let found = previous_version(ctx, &app)?;
+            targets.push((app.name.clone(), found.manifest.version.clone()));
+            planner.update(app, found)
+        });
+        if let Err(err) = result {
+            unplanned += 1;
+            output::error(&err.context(format!("can't roll back '{name}'")));
+        }
+    }
+    let tasks = planner.into_tasks();
+    let wanted = tasks.len() + unplanned;
+    let done = install::run(ctx, tasks, options)?;
+    for (name, version) in &targets {
+        if let Some(mut app) = Installed::read(&ctx.layout, name)?
+            && app.version() == version
+        {
+            app.info.hold = true;
+            app.save_info()?;
+            output::info(format!(
+                "'{name}' is held at {version}; `gelato unhold {name}` lets it update again"
+            ));
+        }
+    }
+    if done < wanted {
+        bail!(
+            "{} of {} failed",
+            wanted - done,
+            output::count(wanted, "app")
+        );
+    }
+    Ok(())
+}
+
+/// The manifest an app had before its last update, as recorded then.
+fn previous_version(ctx: &Ctx, app: &Installed) -> Result<lookup::Found> {
+    let previous = app.previous()?.with_context(|| {
+        format!(
+            "'{}' has no earlier version to go back to (gelato records one with each update)",
+            app.name
+        )
+    })?;
+    let json = serde_json::to_string_pretty(&previous.manifest)?;
+    let manifest = Manifest::from_json(&json).context("invalid recorded manifest")?;
+    let trusted = previous
+        .install
+        .bucket
+        .as_deref()
+        .and_then(|name| Bucket::find(&ctx.layout, name).ok().flatten())
+        .is_some_and(|bucket| ctx.trusts(&bucket));
+    Ok(lookup::Found {
+        name: app.name.clone(),
+        bucket: previous.install.bucket,
+        url: previous.install.url,
+        manifest,
+        json,
+        trusted,
+    })
 }
 
 /// Fetches every bucket in parallel and records the time, like `scoop update`.

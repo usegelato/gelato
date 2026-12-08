@@ -46,6 +46,7 @@ gelato install git ripgrep        # install apps (and what they depend on)
 gelato update                     # update Gelato and your buckets
 gelato update *                   # update all apps
 gelato hold git                   # keep git at its current version
+gelato rollback git               # go back to the version before the last update (and hold it)
 gelato status                     # see what's outdated
 gelato uninstall ripgrep --purge  # remove an app and its settings
 gelato export > apps.json         # save your setup...
