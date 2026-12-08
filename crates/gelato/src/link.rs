@@ -260,18 +260,100 @@ impl App<'_> {
         Ok(())
     }
 
+    /// Undoes [`App::persist`]. A persisted file is linked into the app as a hard link, which
+    /// breaks when the app saves by writing a new file and renaming it over the old one: its
+    /// changes then live only in the app's copy. That copy is saved to `persist` first, if it is
+    /// the newer one, so the changes aren't lost with the app's folder.
     fn unpersist(&self) -> Result<()> {
+        let persist_dir = self.persist_dir();
         for entry in self.manifest.persist()? {
             let source = self.dir.join(&entry.source);
+            let target = persist_dir.join(&entry.target);
             if junction::exists(&source).unwrap_or(false) {
                 remove_link(&source)?;
             } else if source.is_file() {
+                if !is_linked(&source, &target)? {
+                    keep_newer_file(&source, &target)?;
+                }
                 // A hard link: removing this name leaves the persisted file alone.
                 std::fs::remove_file(&source)?;
+            } else if source.is_dir() {
+                // A real folder where the junction was: the app replaced it.
+                keep_newer_files(&source, &target)?;
             }
         }
         Ok(())
     }
+}
+
+/// Persisted paths of an installed app that are no longer linked to their copy in `persist`:
+/// the app replaced the link with a file or folder of its own.
+#[must_use]
+pub fn unlinked_persist(layout: &Layout, app: &Installed) -> Vec<PathBuf> {
+    let persist_dir = layout.persist(&app.name);
+    app.manifest
+        .persist()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| {
+            let source = app.dir.join(&entry.source);
+            let target = persist_dir.join(&entry.target);
+            let unlinked = if source.is_file() {
+                !is_linked(&source, &target).unwrap_or(true)
+            } else {
+                // `exists` fails on a folder that isn't a reparse point at all.
+                source.is_dir() && !junction::exists(&source).unwrap_or(false) && target.is_dir()
+            };
+            unlinked.then_some(source)
+        })
+        .collect()
+}
+
+/// Whether the app's file `source` is still a hard link of the persisted `target`.
+fn is_linked(source: &Path, target: &Path) -> Result<bool> {
+    if !target.is_file() {
+        return Ok(false);
+    }
+    sys::same_file(source, target)
+        .with_context(|| format!("can't compare {} with its persisted copy", source.display()))
+}
+
+/// Copies `source` over `target` if `target` is missing or older.
+fn keep_newer_file(source: &Path, target: &Path) -> Result<()> {
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if target.exists() && modified(source) <= modified(target) {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(source, target).with_context(|| {
+        format!(
+            "can't save {} to {}",
+            source.display(),
+            Layout::friendly(target)
+        )
+    })?;
+    output::info(format!(
+        "Saved changes to {} that weren't persisted (the app had replaced the link)",
+        source.display()
+    ));
+    Ok(())
+}
+
+/// [`keep_newer_file`] for every file in the folder `source`, into `target`.
+fn keep_newer_files(source: &Path, target: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), target.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if kind.is_dir() && !junction::exists(&from).unwrap_or(false) {
+            keep_newer_files(&from, &to)?;
+        } else if kind.is_file() {
+            keep_newer_file(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Scoop Apps`, shared with Scoop.

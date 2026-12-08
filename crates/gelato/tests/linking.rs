@@ -149,6 +149,84 @@ fn persisted_files_and_folders_survive_reinstalls() {
     assert!(world.current("p").join(r"logs\today.log").is_file());
 }
 
+/// Many apps save by writing a new file and renaming it over the old one, which turns the hard
+/// link to the persisted file into a file of the app's own. Its changes are saved before the
+/// app's folder goes.
+#[test]
+fn changes_an_app_saved_past_its_persist_link_are_kept() {
+    let world = World::new();
+    app(
+        &world,
+        "p",
+        &[("settings.ini", b"default"), ("data/a.txt", b"a")],
+        &json!({ "persist": ["settings.ini", "data"] }),
+    );
+    world.ok(&["install", "p"]);
+    let persist = world.root.join(r"persist\p");
+    let save_atomically = |text: &str| {
+        let staged = world.current("p").join("settings.ini.tmp");
+        std::fs::write(&staged, text).unwrap();
+        std::fs::rename(&staged, world.current("p").join("settings.ini")).unwrap();
+    };
+    save_atomically("saved by the app");
+    assert_eq!(
+        std::fs::read_to_string(persist.join("settings.ini")).unwrap(),
+        "default",
+        "the link is broken"
+    );
+    let checkup = world.ok(&["checkup"]);
+    assert!(checkup.stderr.contains("no longer linked"), "{checkup}");
+    assert!(checkup.stderr.contains("gelato reset p"), "{checkup}");
+
+    let run = world.ok(&["update", "p", "--force"]);
+    assert!(run.stderr.contains("Saved changes"), "{run}");
+    assert_eq!(
+        std::fs::read_to_string(persist.join("settings.ini")).unwrap(),
+        "saved by the app"
+    );
+    // Linked again: a plain write reaches persist.
+    std::fs::write(world.current("p").join("settings.ini"), "written").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(persist.join("settings.ini")).unwrap(),
+        "written"
+    );
+    assert!(!world.ok(&["checkup"]).stderr.contains("no longer linked"));
+
+    // The same on uninstall, and for a folder the app replaced.
+    save_atomically("saved again");
+    let data = world.current("p").join("data");
+    junction::delete(&data).unwrap();
+    std::fs::remove_dir(&data).unwrap();
+    std::fs::create_dir_all(data.join("sub")).unwrap();
+    std::fs::write(data.join(r"sub\b.txt"), "b").unwrap();
+    assert!(world.ok(&["checkup"]).stderr.contains(r"current\data"));
+    world.ok(&["uninstall", "p"]);
+    assert_eq!(
+        std::fs::read_to_string(persist.join("settings.ini")).unwrap(),
+        "saved again"
+    );
+    assert_eq!(
+        std::fs::read_to_string(persist.join(r"data\sub\b.txt")).unwrap(),
+        "b"
+    );
+    assert!(
+        persist.join(r"data\a.txt").is_file(),
+        "{:?}",
+        World::names(&persist.join("data"))
+    );
+
+    // An older copy in the app doesn't overwrite newer persisted data.
+    world.ok(&["install", "p"]);
+    save_atomically("stale");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(persist.join("settings.ini"), "newer").unwrap();
+    world.ok(&["reset", "p"]);
+    assert_eq!(
+        std::fs::read_to_string(world.current("p").join("settings.ini")).unwrap(),
+        "newer"
+    );
+}
+
 #[test]
 fn gui_programs_get_a_gui_shim() {
     let world = World::new();

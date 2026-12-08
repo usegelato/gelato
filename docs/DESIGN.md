@@ -55,6 +55,13 @@ the app that owned a command is uninstalled, another installed app that provides
 command over (as in Scoop; `gelato shim alter` switches by hand).
 `--purge` also removes `persist\<app>`. The app's downloads leave the cache too.
 
+Persisted files are hard links and persisted folders junctions, as in Scoop. An app that saves
+by writing a new file and renaming it over the old one breaks the hard link: its changes then
+live only in the app's folder, and Scoop loses them with the next update. Before unlinking (on
+update, uninstall and `reset`), gelato compares each file with its persisted copy by file ID;
+a copy that is no longer linked is saved to `persist` if it is the newer one, and so are the
+files in a folder the app put where the junction was. `checkup` lists such paths.
+
 An uninstall is all or nothing: before any uninstall step runs, `apps\<app>` is renamed into
 a trash folder and back, so a file in use stops it while everything is intact. Afterwards the
 folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
