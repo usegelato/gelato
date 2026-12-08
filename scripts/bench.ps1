@@ -78,6 +78,16 @@ function Assert-State([string] $Name, [string] $State) {
     if ($wrong) { throw "$Name should be $State, but isn't for: $($wrong -join ', ')" }
 }
 
+# Runs native commands without this pwsh's PSModulePath. pwsh fixes it up when it starts
+# powershell.exe itself, but not for children of hyperfine: Windows PowerShell then can't load its
+# own modules (Scoop fails on Get-FileHash and "installs" nothing). Unset, each PowerShell builds
+# its default, as when started from Explorer or cmd. Only native commands run inside the block.
+function Invoke-WithoutPwshModules([scriptblock] $Block) {
+    $saved = [Environment]::GetEnvironmentVariable('PSModulePath')
+    [Environment]::SetEnvironmentVariable('PSModulePath', $null)
+    try { & $Block } finally { [Environment]::SetEnvironmentVariable('PSModulePath', $saved) }
+}
+
 # hyperfine hides what --prepare prints, so the resets log here; the workflow uploads it.
 $prepareLog = Join-Path $work 'prepare.log'
 
@@ -144,6 +154,8 @@ function Write-Summary($Meta) {
         [pscustomobject]$row
     }
     $Meta.results = @($results)
+    $startup = Join-Path $Out 'startup.json'
+    if (Test-Path $startup) { $Meta.powershellStartup = Get-Stat $startup }
     # UTF-8 without a BOM in Windows PowerShell too, so the website can import it as is.
     $json = ($Meta | ConvertTo-Json -Depth 6) + "`n"
     [IO.File]::WriteAllText((Join-Path $Out 'bench.json'), $json, [Text.UTF8Encoding]::new($false))
@@ -230,7 +242,7 @@ foreach ($bench in $benchmarks) {
             # the exit code, and a command that does nothing would look very fast.
             Reset-Tool $name $bench.prepare
             $exe, $arguments = $command -split ' '
-            & $exe @arguments
+            Invoke-WithoutPwshModules { & $exe @arguments }
             if ($LASTEXITCODE -ne 0) { throw "$command failed ($LASTEXITCODE)" }
             Assert-State $name $(if ($bench.name -eq 'install') { 'installed' } else { 'clean' })
             $hyperfine += '--prepare', ("pwsh -NoProfile -File $(ConvertTo-Slash $PSCommandPath) " +
@@ -241,7 +253,7 @@ foreach ($bench in $benchmarks) {
         # The timed runs' output goes to a file (for both tools alike), to read when a check fails.
         $outFile = Join-Path $Out "$($bench.name)-$name.log"
         $hyperfine += '--output', (ConvertTo-Slash $outFile)
-        hyperfine @hyperfine $command
+        Invoke-WithoutPwshModules { hyperfine @hyperfine $command }
         if ($LASTEXITCODE -ne 0) { throw "hyperfine failed for $name $($bench.args)" }
         # The timed command has to have done its job, or the time means nothing.
         try {
@@ -256,7 +268,17 @@ foreach ($bench in $benchmarks) {
     }
 }
 
-$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+# Each timed Scoop command starts Windows PowerShell; this is how long that alone takes, so the
+# website can say how much of Scoop's time it is (an open PowerShell runs scoop in-process).
+Write-Host '::group::Windows PowerShell start-up'
+Invoke-WithoutPwshModules {
+    hyperfine -N --warmup 1 --runs $Runs --export-json (Join-Path $Out 'startup.json') `
+        --command-name 'powershell.exe start-up' 'powershell.exe -NoProfile -Command exit'
+}
+if ($LASTEXITCODE -ne 0) { throw 'hyperfine failed for the start-up baseline' }
+Write-Host '::endgroup::'
+
+$cpu =Get-CimInstance Win32_Processor | Select-Object -First 1
 $computer = Get-CimInstance Win32_ComputerSystem
 $runUrl = $null
 if ($env:GITHUB_RUN_ID) {
