@@ -90,6 +90,15 @@ fn installed_apps(ctx: &Ctx, names: &[String], all: bool) -> Result<Vec<Installe
 
 /// Prints rows as aligned columns on stdout, with a bold header.
 fn table(headers: &[&str], rows: &[Vec<String>]) {
+    print_table(headers, rows, false);
+}
+
+/// [`table`] with the last column dimmed, for details of lesser importance such as links.
+fn table_dim_last(headers: &[&str], rows: &[Vec<String>]) {
+    print_table(headers, rows, true);
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>], dim_last: bool) {
     let widths: Vec<usize> = (0..headers.len())
         .map(|i| {
             rows.iter()
@@ -112,7 +121,18 @@ fn table(headers: &[&str], rows: &[Vec<String>]) {
         line(headers.iter().map(|h| (*h).to_owned()).collect()).bold()
     );
     for row in rows {
-        anstream::println!("{}", line(row.clone()));
+        match row.split_last() {
+            Some((last, rest)) if dim_last && !last.is_empty() => {
+                // Pad every column before it, even empty ones, so it lines up.
+                let padded: Vec<String> = rest
+                    .iter()
+                    .zip(&widths)
+                    .map(|(c, w)| format!("{c:<w$}"))
+                    .collect();
+                anstream::println!("{}  {}", padded.join("  "), last.dimmed());
+            }
+            _ => anstream::println!("{}", line(row.clone())),
+        }
     }
 }
 

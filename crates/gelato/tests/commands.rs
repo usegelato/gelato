@@ -129,6 +129,32 @@ fn hold_blocks_updates_until_unhold() {
 }
 
 #[test]
+fn status_links_to_the_release_notes() {
+    let world = installed_demo();
+    let mut manifest = demo_app(&world, "2.0");
+    manifest["checkver"] = json!({ "github": "https://github.com/example/demo" });
+    world.manifest("local", "demo", &manifest);
+    let status = world.ok(&["status", "--local"]);
+    let header = status.stdout.lines().next().unwrap();
+    let row = status.stdout.lines().nth(1).unwrap();
+    assert!(header.ends_with("Release notes"), "{status}");
+    assert!(
+        row.ends_with("https://github.com/example/demo/releases"),
+        "{status}"
+    );
+    assert_eq!(
+        header.find("Release notes"),
+        row.find("https://"),
+        "aligned: {status}"
+    );
+
+    // Without one, no column.
+    world.manifest("local", "demo", &demo_app(&world, "2.0"));
+    let status = world.ok(&["status", "--local"]);
+    assert!(!status.stdout.contains("Release notes"), "{status}");
+}
+
+#[test]
 fn dependencies_install_first() {
     let world = World::new();
     let (url, hash) = world.serve("/lib.zip", zip(&[("lib.txt", b"lib")]));

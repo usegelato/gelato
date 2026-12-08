@@ -23,11 +23,11 @@ pub fn run(ctx: &Ctx, local: bool) -> Result<()> {
     let mut rows = Vec::new();
     for app in &installed {
         let mut info = Vec::new();
-        let latest = if let Ok(version) = cache.latest_version(app) {
-            version
+        let (latest, notes) = if let Ok(latest) = cache.latest(app) {
+            (latest.version, latest.release_notes)
         } else {
             info.push("Manifest removed".to_owned());
-            String::new()
+            (String::new(), None)
         };
         if app.info.hold {
             info.push("Held".to_owned());
@@ -50,22 +50,30 @@ pub fn run(ctx: &Ctx, local: bool) -> Result<()> {
                 latest,
                 missing.join(" | "),
                 info.join(", "),
+                // Where to read what changed, for apps with an update.
+                notes.filter(|_| outdated).unwrap_or_default(),
             ]);
         }
     }
     if rows.is_empty() {
         output::info("Everything is up to date");
+        return Ok(());
+    }
+    let mut headers = vec![
+        "Name",
+        "Installed",
+        "Latest",
+        "Missing dependencies",
+        "Info",
+    ];
+    if rows.iter().any(|row| !row[5].is_empty()) {
+        headers.push("Release notes");
+        super::table_dim_last(&headers, &rows);
     } else {
-        super::table(
-            &[
-                "Name",
-                "Installed",
-                "Latest",
-                "Missing dependencies",
-                "Info",
-            ],
-            &rows,
-        );
+        for row in &mut rows {
+            row.pop();
+        }
+        super::table(&headers, &rows);
     }
     Ok(())
 }
