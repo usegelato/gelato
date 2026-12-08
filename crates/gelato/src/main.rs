@@ -19,6 +19,7 @@ mod leftovers;
 mod link;
 mod lookup;
 mod manifest;
+mod mismatch;
 mod output;
 mod script;
 mod selfupdate;

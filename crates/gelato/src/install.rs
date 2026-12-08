@@ -22,6 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::ctx::Ctx;
 use crate::download::{self, Request};
 use crate::extract::{self, Helper};
+use crate::hash::Mismatch;
 use crate::installed::{
     INFO_FILE, InstallInfo, Installed, MANIFEST_FILE, PREVIOUS_FILE, Previous, read_previous,
     write_json,
@@ -254,7 +255,11 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
                         if task.previous.is_none() {
                             let _ = std::fs::remove_dir(ctx.layout.app(&name));
                         }
+                        let mismatch = err.downcast_ref::<Mismatch>().is_some();
                         output::error(&err.context(format!("failed to {verb} '{name}'")));
+                        if mismatch {
+                            output::hint(crate::mismatch::explain(ctx, &task.found));
+                        }
                     }
                 }
             }
@@ -262,8 +267,18 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
         },
     );
 
-    let (mut installed, mut updated, mut rolled_back) = (0, 0, 0);
+    summarize(start.elapsed(), &done);
     for task in &done {
+        show_notes(ctx, task);
+    }
+    show_suggestions(ctx, &done);
+    Ok(done.len())
+}
+
+/// `Installed 2 apps in 1.2s` (and updated, rolled back), then a line per app.
+fn summarize(elapsed: Duration, done: &[Task]) {
+    let (mut installed, mut updated, mut rolled_back) = (0, 0, 0);
+    for task in done {
         match &task.previous {
             None => installed += 1,
             Some(p) if crate::version::is_newer(p.version(), &task.found.manifest.version) => {
@@ -278,13 +293,10 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
         ("Rolled back", rolled_back),
     ] {
         if count > 0 {
-            output::summary(
-                format!("{verb} {}", output::count(count, "app")),
-                start.elapsed(),
-            );
+            output::summary(format!("{verb} {}", output::count(count, "app")), elapsed);
         }
     }
-    for task in &done {
+    for task in done {
         let version = &task.found.manifest.version;
         match &task.previous {
             Some(previous) => output::change(
@@ -295,11 +307,6 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
             None => output::change(&Change::Added, &task.found.name, version),
         }
     }
-    for task in &done {
-        show_notes(ctx, task);
-    }
-    show_suggestions(ctx, &done);
-    Ok(done.len())
 }
 
 /// The checks before a task's downloads start: administrator rights, then script approval.

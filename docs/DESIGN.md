@@ -77,7 +77,10 @@ folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
 
 - **Hashes are mandatory.** A download without one is refused unless `--skip-hash-check` is
   given. The hash, not the transport, is the integrity guarantee, so plain `http` URLs are
-  allowed (127 in the surveyed buckets).
+  allowed (127 in the surveyed buckets). A mismatch comes with a hint: gelato fetches the app's
+  bucket and either says it has a fixed manifest now (run the command again) or that the file
+  was replaced upstream, with when the manifest last changed and where to report it (GitHub's
+  API, for buckets on GitHub).
 - **Paths are confined.** Archive entries with absolute paths or `..` are refused, links in
   archives are skipped, and shim, shortcut and persist names and `extract_dir`/`extract_to`
   can't leave the app's directory.

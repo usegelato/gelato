@@ -101,6 +101,52 @@ fn buckets_are_cloned_updated_and_removed() {
     world.fails(&["bucket", "rm", "mine"]);
 }
 
+/// A hash mismatch because the local copy of the bucket is behind: the hint says the bucket
+/// has a fix (it is fetched to find out), and running the command again works.
+#[test]
+fn a_hash_mismatch_fixed_upstream_is_explained() {
+    let world = World::new();
+    let good = demo_app(&world, "1.0");
+    let mut bad = good.clone();
+    bad["hash"] = serde_json::json!("0".repeat(64));
+    let remote = repo(&world, &[("demo", bad.to_string())]);
+    world.ok(&["bucket", "add", "mine", &remote.display().to_string()]);
+    commit(&remote, &[("demo", good.to_string())], "fix demo's hash");
+
+    let run = world.fails(&["install", "demo"]);
+    assert!(run.stderr.contains("hash check failed"), "{run}");
+    assert!(
+        run.stderr
+            .contains("hint: bucket 'mine' was out of date and has a fixed manifest now"),
+        "{run}"
+    );
+    world.ok(&["install", "demo"]);
+
+    // A newer version upstream is named.
+    let mut bad = demo_app(&world, "2.0");
+    bad["hash"] = serde_json::json!("0".repeat(64));
+    commit(
+        &remote,
+        &[("demo", bad.to_string())],
+        "demo 2.0, wrong hash",
+    );
+    world.ok(&["update"]);
+    commit(
+        &remote,
+        &[("demo", demo_app(&world, "3.0").to_string())],
+        "demo 3.0",
+    );
+    let run = world.fails(&["update", "demo"]);
+    assert!(run.stderr.contains("has 'demo' 3.0 now"), "{run}");
+
+    // Unreachable: the hint says so.
+    commit(&remote, &[("demo", bad.to_string())], "demo 2.0 again");
+    world.ok(&["update"]);
+    std::fs::remove_dir_all(&remote).unwrap();
+    let run = world.fails(&["update", "demo"]);
+    assert!(run.stderr.contains("couldn't check bucket 'mine'"), "{run}");
+}
+
 #[test]
 fn a_scoopfile_brings_its_buckets_along() {
     let old = World::new();

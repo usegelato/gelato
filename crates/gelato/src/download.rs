@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::cache;
-use crate::hash::{file_digest, verify};
+use crate::hash::{Mismatch, file_digest, verify};
 use crate::http::Http;
 use crate::manifest::{Download, HashAlgorithm};
 use crate::output;
@@ -133,7 +133,11 @@ impl Stream<'_> {
         }
         match guard.as_ref().expect("just waited for Some") {
             Ok(fetched) => Ok(fetched.path.clone()),
-            Err(err) => Err(anyhow!("{err:#}")),
+            // Keep a hash mismatch recognizable: the installer explains it.
+            Err(err) => Err(match err.downcast_ref::<Mismatch>() {
+                Some(mismatch) => mismatch.clone().into(),
+                None => anyhow!("{err:#}"),
+            }),
         }
     }
 }

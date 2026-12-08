@@ -197,7 +197,18 @@ fn a_bad_download_changes_nothing() {
     world.manifest("local", "demo", &manifest);
     let run = world.fails(&["install", "demo"]);
     assert!(run.stderr.contains("hash check failed"), "{run}");
+    assert!(
+        run.stderr.contains("hint: bucket 'local' is up to date")
+            && run
+                .stderr
+                .contains("tell the maintainers of bucket 'local'"),
+        "the hint says who can fix it: {run}"
+    );
     assert!(!world.apps().join("demo").exists());
+    let file = world.dir.path().join("demo.json");
+    std::fs::write(&file, manifest.to_string()).unwrap();
+    let run = world.fails(&["install", &file.display().to_string()]);
+    assert!(run.stderr.contains("tell whoever publishes it"), "{run}");
     assert_eq!(
         World::names(&world.root.join("cache")),
         Vec::<String>::new()

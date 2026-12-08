@@ -123,6 +123,15 @@ pub fn warn(message: impl Display) {
     ));
 }
 
+/// `hint: ...`, what to do about an error just shown; like warnings, shown even with `--quiet`.
+pub fn hint(message: impl Display) {
+    line(format_args!(
+        "{}{} {message}",
+        "hint".cyan().bold(),
+        ":".bold()
+    ));
+}
+
 /// `error: ...` with a `Caused by:` line per cause.
 pub fn error(err: &anyhow::Error) {
     line(format_args!("{}{} {err}", "error".red().bold(), ":".bold()));
@@ -241,6 +250,21 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
+/// `5 minutes ago`, `3 hours ago`, `2 days ago`.
+#[must_use]
+pub fn ago(time: jiff::Timestamp) -> String {
+    let seconds = jiff::Timestamp::now().duration_since(time).as_secs().max(0);
+    let (n, unit) = match seconds {
+        ..3600 => (seconds / 60, "minute"),
+        3600..86_400 => (seconds / 3600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    format!(
+        "{} ago",
+        count(usize::try_from(n).unwrap_or(usize::MAX), unit)
+    )
+}
+
 /// `1 app`, `2 apps`
 #[must_use]
 pub fn count(n: usize, noun: &str) -> String {
@@ -248,5 +272,23 @@ pub fn count(n: usize, noun: &str) -> String {
         format!("1 {noun}")
     } else {
         format!("{n} {noun}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_ago() {
+        let before = |seconds: i64| {
+            jiff::Timestamp::now()
+                .checked_sub(jiff::SignedDuration::from_secs(seconds))
+                .unwrap()
+        };
+        assert_eq!(ago(before(30)), "0 minutes ago");
+        assert_eq!(ago(before(120)), "2 minutes ago");
+        assert_eq!(ago(before(3 * 3600 + 5)), "3 hours ago");
+        assert_eq!(ago(before(86_400)), "1 day ago");
     }
 }
