@@ -1,8 +1,11 @@
 <#
-Times Gelato against Scoop on one machine: listing, searching, showing info, installing and
-uninstalling a fixed set of apps. Downloads are cached before anything is timed (and restored
-before every install), so the network isn't part of the numbers. Each tool gets its own root
-folder and cache. Writes hyperfine's JSON for every command, and a summary, bench.json, to -Out.
+Times Gelato against Scoop on one machine: listing, searching, showing info, installing,
+uninstalling and updating a fixed set of apps. Downloads are cached before anything is timed (and
+restored before every install), so the network isn't part of the numbers - except in `update *`,
+which, as in real use, first fetches the buckets from GitHub: before each run the Main bucket is
+rewound -BehindDays and the apps installed at that commit's (older) versions. Each tool gets its
+own root folder, cache and config. Writes hyperfine's JSON for every command, and a summary,
+bench.json, to -Out.
 
 Runs in .github/workflows/bench.yml. It installs Scoop and Gelato, adds them to the user's PATH and
 writes Scoop's config file, so don't run it on your own machine.
@@ -14,8 +17,10 @@ param(
     # Timed runs for the quick commands, and for install and uninstall.
     [int] $Runs = 10,
     [int] $SlowRuns = 5,
+    # How far behind the Main bucket (and so the apps) are before each `update *`.
+    [int] $BehindDays = 30,
     # Internal: hyperfine's --prepare calls the script back with these to reset a tool's root.
-    [ValidateSet('', 'clean', 'installed')] [string] $Prepare = '',
+    [ValidateSet('', 'clean', 'installed', 'outdated')] [string] $Prepare = '',
     [ValidateSet('', 'scoop', 'gelato')] [string] $Tool = '',
     # Only rebuild bench.json from the hyperfine files in -Out (safe to run anywhere).
     [switch] $Summarize
@@ -47,11 +52,75 @@ function Get-BenchCommand([string] $Name) {
     }
 }
 
-# Points SCOOP and SCOOP_CACHE (both tools read them) at the tool's own folders.
+# Points SCOOP, SCOOP_CACHE and XDG_CONFIG_HOME (all read by both tools) at the tool's own folders,
+# so neither sees the other's config.json, where `last_update` lives.
 function Use-Tool([string] $Name) {
     $env:SCOOP = Get-Root $Name
     $env:SCOOP_CACHE = Join-Path (Get-Root $Name) 'cache'
+    $env:XDG_CONFIG_HOME = Join-Path (Get-Root $Name) 'config'
 }
+
+# Sets `last_update`: both tools refresh themselves and their buckets before installing or
+# updating apps when it's over 3 hours old.
+function Set-LastUpdate([datetime] $When) {
+    $dir = Join-Path $env:XDG_CONFIG_HOME 'scoop'
+    $file = Join-Path $dir 'config.json'
+    $config = if (Test-Path $file) { Get-Content $file -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
+    $config | Add-Member -Force NoteProperty last_update $When.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffK')
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    # No BOM: gelato's JSON parser refuses one.
+    [IO.File]::WriteAllText($file, ($config | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+}
+
+function Invoke-Git([string[]] $Arguments) {
+    $result = git @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "git $Arguments failed ($LASTEXITCODE)" }
+    $result
+}
+
+# The Main bucket: a normal clone in Scoop (it reads HEAD), a bare shallow one in gelato (it reads
+# origin/HEAD, which its fetch moves).
+function Get-Bucket([string] $Name) { Join-Path (Get-Root $Name) 'buckets\main' }
+
+function Get-BucketCommit([string] $Name) {
+    $dir = Get-Bucket $Name
+    if (Test-Path (Join-Path $dir '.git')) { return Invoke-Git @('-C', $dir, 'rev-parse', 'HEAD') }
+    $origin = git -C $dir rev-parse --verify -q refs/remotes/origin/HEAD
+    if ($LASTEXITCODE -eq 0) { return $origin }
+    Invoke-Git @('-C', $dir, 'rev-parse', 'HEAD')
+}
+
+# Rewinds the bucket to $Sha (fetching that one commit the first time), locally and as each tool
+# keeps it, so its next fetch is a normal one from there.
+function Set-BucketCommit([string] $Name, [string] $Sha) {
+    $dir = Get-Bucket $Name
+    git -C $dir cat-file -e "$Sha^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Invoke-Git @('-C', $dir, 'fetch', '-q', '--depth', '1', 'origin', $Sha) | Out-Null
+    }
+    if (Test-Path (Join-Path $dir '.git')) {
+        Invoke-Git @('-C', $dir, 'reset', '-q', '--hard', $Sha) | Out-Null
+    } else {
+        Invoke-Git @('-C', $dir, 'update-ref', 'refs/remotes/origin/HEAD', $Sha) | Out-Null
+        Invoke-Git @('-C', $dir, 'update-ref', 'HEAD', $Sha) | Out-Null
+    }
+    $global:LASTEXITCODE = 0
+}
+
+# Installed version of each benchmarked app, from the manifest in `current`: gelato's is a real
+# folder with scoop-manifest.json, Scoop's a link to a version folder with manifest.json.
+function Get-AppVersions([string] $Name) {
+    $versions = [ordered]@{}
+    foreach ($app in $Apps) {
+        $current = Join-Path (Get-Root $Name) "apps\$app\current"
+        $manifest = 'scoop-manifest.json', 'manifest.json' |
+            ForEach-Object { Join-Path $current $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        $versions[$app] = if ($manifest) { (Get-Content $manifest -Raw | ConvertFrom-Json).version } else { $null }
+    }
+    $versions
+}
+
+$oldCommitFile = Join-Path $work 'old-commit.txt'
 
 function Invoke-Tool([string] $Name, [string[]] $Arguments) {
     & (Get-ToolExe $Name) @Arguments
@@ -102,7 +171,7 @@ function Reset-Tool([string] $Name, [string] $State) {
     Use-Tool $Name
     $installed = Get-InstalledApp $Name
     "--- $Name -> $State (installed: $($installed -join ' '))" | Add-Content $prepareLog
-    if ($State -eq 'clean' -and $installed) {
+    if (($State -in 'clean', 'outdated') -and $installed) {
         & (Get-ToolExe $Name) uninstall @installed *>> $prepareLog
         "exit $LASTEXITCODE" | Add-Content $prepareLog
     }
@@ -114,7 +183,29 @@ function Reset-Tool([string] $Name, [string] $State) {
             "exit $LASTEXITCODE" | Add-Content $prepareLog
         }
     }
+    if ($State -eq 'outdated') {
+        # The apps as they were -BehindDays ago, the bucket still there and due a refresh.
+        $old = (Get-Content $oldCommitFile -Raw).Trim()
+        Set-BucketCommit $Name $old
+        Set-LastUpdate (Get-Date)
+        & (Get-ToolExe $Name) install @Apps *>> $prepareLog
+        "exit $LASTEXITCODE" | Add-Content $prepareLog
+        # Keep the old versions' downloads, and put back the new ones gelato's install pruned.
+        Copy-Folder $env:SCOOP_CACHE (Join-Path $work "$Name-cache")
+        Copy-Folder (Join-Path $work "$Name-cache") $env:SCOOP_CACHE
+        Set-LastUpdate (Get-Date).AddDays(-2)
+        if ((Get-BucketCommit $Name) -ne $old) { throw "$Name's bucket isn't at $old" }
+        "versions: $((Get-AppVersions $Name).Values -join ' ')" | Add-Content $prepareLog
+        $State = 'installed'
+    }
     Assert-State $Name $State
+}
+
+# After `update *`: the bucket moved on and the apps are at its versions.
+function Assert-Updated([string] $Name) {
+    $old = (Get-Content $oldCommitFile -Raw).Trim()
+    if ((Get-BucketCommit $Name) -eq $old) { throw "$Name update * didn't fetch the bucket" }
+    Assert-State $Name 'installed'
 }
 
 $appList = $Apps -join ' '
@@ -124,6 +215,7 @@ $benchmarks = @(
     @{ name = 'info'; args = 'info git'; runs = $Runs }
     @{ name = 'install'; args = "install $appList"; runs = $SlowRuns; prepare = 'clean' }
     @{ name = 'uninstall'; args = "uninstall $appList"; runs = $SlowRuns; prepare = 'installed' }
+    @{ name = 'update'; args = 'update *'; runs = $SlowRuns; prepare = 'outdated' }
 )
 
 # Wall-clock statistics from one hyperfine JSON file: schema 2 (hyperfine 2) keeps them under
@@ -185,7 +277,7 @@ if ($Summarize) {
     $old = Get-Content (Join-Path $Out 'bench.json') -Raw | ConvertFrom-Json
     Write-Summary ([ordered]@{
             date = $old.date; run = $old.run; machine = $old.machine
-            versions = $old.versions; apps = $old.apps
+            versions = $old.versions; apps = $old.apps; update = $old.update
         })
     exit 0
 }
@@ -225,6 +317,38 @@ foreach ($name in $tools) {
     Write-Host '::endgroup::'
 }
 
+# The Main bucket -BehindDays ago: `update *` starts from there. Both tools' buckets must be git
+# clones for that (Scoop's installer can leave an unpacked zip).
+Write-Host '::group::Find the Main bucket as it was'
+$until = (Get-Date).ToUniversalTime().AddDays(-$BehindDays).ToString('yyyy-MM-ddTHH:mm:ssZ')
+$headers = @{}
+if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
+$oldCommit = @(Invoke-RestMethod -Headers $headers `
+        "https://api.github.com/repos/ScoopInstaller/Main/commits?until=$until&per_page=1")[0]
+Set-Content $oldCommitFile $oldCommit.sha
+Write-Host "Main at $($oldCommit.sha), $($oldCommit.commit.committer.date)"
+foreach ($name in $tools) {
+    Use-Tool $name
+    $bucket = Get-Bucket $name
+    if (-not (Test-Path (Join-Path $bucket '.git')) -and -not (Test-Path (Join-Path $bucket 'HEAD'))) {
+        Write-Host "$name's Main bucket isn't a git clone; adding it again"
+        Invoke-Tool $name @('bucket', 'rm', 'main')
+        Invoke-Tool $name @('bucket', 'add', 'main')
+    }
+    Write-Host "$name's Main bucket: $(Get-BucketCommit $name)"
+}
+Write-Host '::endgroup::'
+$updates = [ordered]@{}
+
+# The timed command has to have done its job, or the time means nothing.
+function Assert-After([string] $Name, [string] $Bench) {
+    switch ($Bench) {
+        'install' { Assert-State $Name 'installed' }
+        'uninstall' { Assert-State $Name 'clean' }
+        'update' { Assert-Updated $Name }
+    }
+}
+
 foreach ($bench in $benchmarks) {
     foreach ($name in $tools) {
         Write-Host "::group::$name $($bench.args)"
@@ -241,10 +365,21 @@ foreach ($bench in $benchmarks) {
             # One untimed run with its output shown, which has to do its job: hyperfine only sees
             # the exit code, and a command that does nothing would look very fast.
             Reset-Tool $name $bench.prepare
+            $before = Get-AppVersions $name
             $exe, $arguments = $command -split ' '
             Invoke-WithoutPwshModules { & $exe @arguments }
             if ($LASTEXITCODE -ne 0) { throw "$command failed ($LASTEXITCODE)" }
-            Assert-State $name $(if ($bench.name -eq 'install') { 'installed' } else { 'clean' })
+            Assert-After $name $bench.name
+            # Keep whatever it downloaded (the new versions, for update) for the timed runs.
+            Copy-Folder $env:SCOOP_CACHE (Join-Path $work "$name-cache")
+            if ($bench.name -eq 'update') {
+                $after = Get-AppVersions $name
+                $updates[$name] = @($Apps | Where-Object { $before[$_] -ne $after[$_] } | ForEach-Object {
+                        [ordered]@{ app = $_; from = $before[$_]; to = $after[$_] }
+                    })
+                Write-Host "Updated: $(($updates[$name] | ForEach-Object { "$($_.app) $($_.from) -> $($_.to)" }) -join ', ')"
+                if (-not $updates[$name]) { throw "$name update * updated nothing; try a larger -BehindDays" }
+            }
             $hyperfine += '--prepare', ("pwsh -NoProfile -File $(ConvertTo-Slash $PSCommandPath) " +
                 "-Prepare $($bench.prepare) -Tool $name -Apps $($Apps -join ',')")
         } else {
@@ -255,10 +390,8 @@ foreach ($bench in $benchmarks) {
         $hyperfine += '--output', (ConvertTo-Slash $outFile)
         Invoke-WithoutPwshModules { hyperfine @hyperfine $command }
         if ($LASTEXITCODE -ne 0) { throw "hyperfine failed for $name $($bench.args)" }
-        # The timed command has to have done its job, or the time means nothing.
         try {
-            if ($bench.name -eq 'install') { Assert-State $name 'installed' }
-            if ($bench.name -eq 'uninstall') { Assert-State $name 'clean' }
+            Assert-After $name $bench.name
         } catch {
             Write-Host "--- output of the timed runs ($outFile):"
             Get-Content $outFile -Tail 60 -ErrorAction SilentlyContinue
@@ -278,7 +411,15 @@ Invoke-WithoutPwshModules {
 if ($LASTEXITCODE -ne 0) { throw 'hyperfine failed for the start-up baseline' }
 Write-Host '::endgroup::'
 
-$cpu =Get-CimInstance Win32_Processor | Select-Object -First 1
+# Both tools should have updated the same apps to the same versions. Only a commit landing in Main
+# between their fetches could make them differ; say so rather than fail.
+if ($updates.scoop -and $updates.gelato) {
+    $scoopTo = ($updates.scoop | ForEach-Object { "$($_.app)=$($_.to)" }) -join ' '
+    $gelatoTo = ($updates.gelato | ForEach-Object { "$($_.app)=$($_.to)" }) -join ' '
+    if ($scoopTo -ne $gelatoTo) { Write-Host "::warning::update * differed: scoop $scoopTo; gelato $gelatoTo" }
+}
+
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $computer = Get-CimInstance Win32_ComputerSystem
 $runUrl = $null
 if ($env:GITHUB_RUN_ID) {
@@ -296,4 +437,10 @@ Write-Summary ([ordered]@{
         }
         versions = $versions
         apps = $Apps
+        update = [ordered]@{
+            behindDays = $BehindDays
+            from = $oldCommit.sha
+            fromDate = $oldCommit.commit.committer.date
+            apps = @($updates.gelato)
+        }
     })
