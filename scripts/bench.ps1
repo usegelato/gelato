@@ -76,6 +76,7 @@ if ($Prepare) {
 
 New-Item -ItemType Directory -Force $work, $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
+hyperfine --version
 
 Write-Host '::group::Install Scoop'
 Use-Tool scoop
@@ -122,6 +123,8 @@ foreach ($bench in $benchmarks) {
         Write-Host "::group::$name $($bench.args)"
         Use-Tool $name
         $hyperfine = @(
+            # cmd by full path: scoop's shim is a .cmd, which needs a shell to run.
+            '--shell', $env:ComSpec,
             '--runs', $bench.runs,
             '--export-json', (Join-Path $Out "$($bench.name)-$name.json"),
             '--command-name', "$name $($bench.args)"
