@@ -233,9 +233,16 @@ fn find_in_buckets(ctx: &Ctx, name: &str) -> Result<Found> {
         }
     }
     let mut found = found.into_iter();
-    let first = found
-        .next()
-        .with_context(|| format!("couldn't find manifest for '{name}'"))?;
+    let Some(first) = found.next() else {
+        let elsewhere = crate::known::find(ctx, |app| app.eq_ignore_ascii_case(name));
+        if elsewhere.is_empty() {
+            bail!("couldn't find manifest for '{name}'");
+        }
+        bail!(
+            "couldn't find '{name}' in your buckets; it's in {}",
+            crate::known::hint(&elsewhere)
+        );
+    };
     let others: Vec<_> = found.filter_map(|f| f.bucket).collect();
     if !others.is_empty() {
         crate::output::warn(format!(

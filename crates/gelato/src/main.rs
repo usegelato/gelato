@@ -13,6 +13,7 @@ mod hash;
 mod http;
 mod install;
 mod installed;
+mod known;
 mod layout;
 mod leftovers;
 mod link;

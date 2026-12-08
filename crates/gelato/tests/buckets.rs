@@ -134,6 +134,64 @@ fn known_buckets_are_listed() {
     world.ok(&["bucket", "list"]);
 }
 
+/// An app that isn't in the added buckets but in one of Scoop's known ones: `install` and
+/// `search` name the bucket to add. Bucket listings come from GitHub's API, cached for a day.
+#[test]
+fn apps_in_known_buckets_that_arent_added_are_pointed_out() {
+    let world = World::new();
+    world.manifest("main", "demo", &demo_app(&world, "1.0"));
+    let listing = |names: &[&str]| {
+        let mut tree = vec![
+            serde_json::json!({ "path": "bucket", "type": "tree" }),
+            serde_json::json!({ "path": "scripts/vscode.json", "type": "blob" }),
+        ];
+        for name in names {
+            tree.push(serde_json::json!({ "path": format!("bucket/{name}.json"), "type": "blob" }));
+        }
+        serde_json::json!({ "tree": tree }).to_string().into_bytes()
+    };
+    let extras = "/api/repos/ScoopInstaller/Extras/git/trees/HEAD?recursive=1";
+    let versions = "/api/repos/ScoopInstaller/Versions/git/trees/HEAD?recursive=1";
+    let main = "/api/repos/ScoopInstaller/Main/git/trees/HEAD?recursive=1";
+    world.server.put(extras, listing(&["vscode", "vscodium"]));
+    world
+        .server
+        .put(versions, listing(&["vscode-insiders", "vscode"]));
+    world.server.put(main, listing(&["vscode"]));
+
+    let run = world.fails(&["install", "vscode"]);
+    assert!(
+        run.stderr.contains(
+            "it's in the extras and versions buckets: add one with `gelato bucket add extras`"
+        ),
+        "{run}"
+    );
+    assert_eq!(world.server.hits(main), 0, "main is added: not asked");
+    let run = world.fails(&["install", "vscodium"]);
+    assert!(run.stderr.contains("`gelato bucket add extras`"), "{run}");
+    assert_eq!(world.server.hits(extras), 1, "the listing is cached");
+
+    let search = world.ok(&["search", "^vscod"]);
+    assert!(
+        search.stderr.contains("No matches in your buckets"),
+        "{search}"
+    );
+    for text in ["vscode-insiders", "versions", "vscodium", "extras"] {
+        assert!(search.stdout.contains(text), "{text}: {search}");
+    }
+    assert!(!search.stdout.contains("scripts"), "{search}");
+
+    // Nothing anywhere: the plain error.
+    let run = world.fails(&["install", "nothing-like-it"]);
+    assert!(run.stderr.contains("couldn't find manifest"), "{run}");
+    assert!(
+        world
+            .ok(&["search", "nothing-like-it"])
+            .stderr
+            .contains("No matches found")
+    );
+}
+
 #[test]
 fn an_app_in_two_buckets_names_the_one_it_uses() {
     let world = World::new();

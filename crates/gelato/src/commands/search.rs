@@ -3,7 +3,9 @@ use serde::Deserialize;
 
 use crate::bucket::Bucket;
 use crate::ctx::Ctx;
+use crate::known;
 use crate::manifest::{List, Pair};
+use crate::output;
 
 /// Just what search shows; skips parsing (and validating) whole manifests.
 #[derive(Deserialize)]
@@ -42,8 +44,22 @@ pub fn run(ctx: &Ctx, query: Option<&str>) -> Result<()> {
     for result in results {
         rows.extend(result?);
     }
+    if rows.is_empty() && query.is_some() {
+        // Like Scoop: look in the known buckets that aren't added before giving up.
+        let elsewhere = known::find(ctx, |app| pattern.is_match(app));
+        if !elsewhere.is_empty() {
+            output::info(format!(
+                "No matches in your buckets; found in {}",
+                known::hint(&elsewhere)
+            ));
+            rows = elsewhere
+                .into_iter()
+                .map(|m| vec![m.app, String::new(), m.bucket, String::new()])
+                .collect();
+        }
+    }
     if rows.is_empty() {
-        crate::output::info("No matches found");
+        output::info("No matches found");
         return Ok(());
     }
     super::table(&["Name", "Version", "Source", "Binaries"], &rows);

@@ -84,6 +84,10 @@ folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
 - **No elevation**, user-scope environment only. `--global` is out of scope for v1.
 - **No silent bucket switch:** an installed app updates from the bucket it came from. A name in
   two buckets warns and takes the first (known buckets first); write `bucket/app` to choose.
+  An app in none of the added buckets is looked up in the known buckets that aren't added, and
+  the error names the bucket to add (`search` lists such apps too, as Scoop's does). Each
+  bucket's file list comes from GitHub's tree API and is cached for a day in
+  `cache\gelato-known-buckets.json`; nothing is ever added or installed from there unasked.
 - `unsafe` is denied workspace-wide and allowed only in `gelato::sys` and the shim's three
   Win32 functions.
 
@@ -182,6 +186,7 @@ Everything gelato writes can be redirected, which the end-to-end tests use:
 | `XDG_CONFIG_HOME` | the config file |
 | `APPDATA` | Start menu shortcuts |
 | `GELATO_TEST_ENV_KEY` | user environment: `HKCU\<key>` instead of `HKCU\Environment` |
+| `GELATO_TEST_GITHUB_API` | GitHub's API (known-bucket listings) |
 
 ## Bucket survey
 
