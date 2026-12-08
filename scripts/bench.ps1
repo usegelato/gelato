@@ -16,7 +16,9 @@ param(
     [int] $SlowRuns = 5,
     # Internal: hyperfine's --prepare calls the script back with these to reset a tool's root.
     [ValidateSet('', 'clean', 'installed')] [string] $Prepare = '',
-    [ValidateSet('', 'scoop', 'gelato')] [string] $Tool = ''
+    [ValidateSet('', 'scoop', 'gelato')] [string] $Tool = '',
+    # Only rebuild bench.json from the hyperfine files in -Out (safe to run anywhere).
+    [switch] $Summarize
 )
 $ErrorActionPreference = 'Stop'
 # `pwsh -File` passes "a,b,c" as one string.
@@ -56,11 +58,28 @@ function Invoke-Tool([string] $Name, [string[]] $Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Name $Arguments failed ($LASTEXITCODE)" }
 }
 
+# Apps with a `current` link: a folder left behind by a failed uninstall doesn't count.
 function Get-InstalledApp([string] $Name) {
     $apps = Join-Path (Get-Root $Name) 'apps'
     if (-not (Test-Path $apps)) { return @() }
-    @(Get-ChildItem $apps -Directory | Where-Object Name -NotIn 'scoop', 'gelato' | ForEach-Object Name)
+    @(Get-ChildItem $apps -Directory |
+            Where-Object { $_.Name -notin 'scoop', 'gelato' -and (Test-Path (Join-Path $_.FullName 'current')) } |
+            ForEach-Object Name)
 }
+
+# Throws unless every benchmarked app is installed ('installed') or none is ('clean').
+function Assert-State([string] $Name, [string] $State) {
+    $now = Get-InstalledApp $Name
+    $wrong = if ($State -eq 'clean') {
+        @($Apps | Where-Object { $_ -in $now })
+    } else {
+        @($Apps | Where-Object { $_ -notin $now })
+    }
+    if ($wrong) { throw "$Name should be $State, but isn't for: $($wrong -join ', ')" }
+}
+
+# hyperfine hides what --prepare prints, so the resets log here; the workflow uploads it.
+$prepareLog = Join-Path $work 'prepare.log'
 
 function Copy-Folder([string] $From, [string] $To) {
     robocopy $From $To /E /NFL /NDL /NJH /NJS /NP | Out-Null
@@ -72,18 +91,90 @@ function Copy-Folder([string] $From, [string] $To) {
 function Reset-Tool([string] $Name, [string] $State) {
     Use-Tool $Name
     $installed = Get-InstalledApp $Name
+    "--- $Name -> $State (installed: $($installed -join ' '))" | Add-Content $prepareLog
     if ($State -eq 'clean' -and $installed) {
-        & (Get-ToolExe $Name) uninstall @installed *> $null
+        & (Get-ToolExe $Name) uninstall @installed *>> $prepareLog
+        "exit $LASTEXITCODE" | Add-Content $prepareLog
     }
     Copy-Folder (Join-Path $work "$Name-cache") $env:SCOOP_CACHE
     if ($State -eq 'installed') {
         $missing = @($Apps | Where-Object { $_ -notin $installed })
-        if ($missing) { Invoke-Tool $Name (@('install') + $missing) *> $null }
+        if ($missing) {
+            & (Get-ToolExe $Name) install @missing *>> $prepareLog
+            "exit $LASTEXITCODE" | Add-Content $prepareLog
+        }
+    }
+    Assert-State $Name $State
+}
+
+$appList = $Apps -join ' '
+$benchmarks = @(
+    @{ name = 'list'; args = 'list'; runs = $Runs }
+    @{ name = 'search'; args = 'search ripgrep'; runs = $Runs }
+    @{ name = 'info'; args = 'info git'; runs = $Runs }
+    @{ name = 'install'; args = "install $appList"; runs = $SlowRuns; prepare = 'clean' }
+    @{ name = 'uninstall'; args = "uninstall $appList"; runs = $SlowRuns; prepare = 'installed' }
+)
+
+# Wall-clock statistics from one hyperfine JSON file: schema 2 (hyperfine 2) keeps them under
+# summary.time_wall_clock, older versions at the top of each result.
+function Get-Stat([string] $File) {
+    $r = (Get-Content $File -Raw | ConvertFrom-Json).results[0]
+    if ($r.summary) {
+        $s = $r.summary.time_wall_clock
+        $runs = $s.count
+    } else {
+        $s = $r
+        $runs = $r.times.Count
+    }
+    if (-not $s.median) { throw "no wall-clock times in $File" }
+    [ordered]@{
+        median = $s.median; mean = $s.mean; stddev = $s.stddev
+        min = $s.min; max = $s.max; runs = $runs
+    }
+}
+
+# Writes bench.json, the run's details ($Meta) and every command's times, and the job summary.
+function Write-Summary($Meta) {
+    $results = foreach ($bench in $benchmarks) {
+        $row = [ordered]@{ name = $bench.name; command = $bench.args }
+        foreach ($name in $tools) {
+            $row[$name] = Get-Stat (Join-Path $Out "$($bench.name)-$name.json")
+        }
+        [pscustomobject]$row
+    }
+    $Meta.results = @($results)
+    # UTF-8 without a BOM in Windows PowerShell too, so the website can import it as is.
+    $json = ($Meta | ConvertTo-Json -Depth 6) + "`n"
+    [IO.File]::WriteAllText((Join-Path $Out 'bench.json'), $json, [Text.UTF8Encoding]::new($false))
+
+    if ($env:GITHUB_STEP_SUMMARY) {
+        $md = @(
+            "## Gelato $($Meta.versions.gelato) vs Scoop $($Meta.versions.scoop)", '',
+            "$($Meta.machine.cpu), $($Meta.machine.threads) threads. Median of the timed runs; downloads cached.", '',
+            '| Command | Scoop | Gelato | Scoop / Gelato |', '| --- | ---: | ---: | ---: |'
+        )
+        foreach ($r in $results) {
+            $md += '| `{0}` | {1:N3} s | {2:N3} s | {3:N1}x |' -f
+                $r.command, $r.scoop.median, $r.gelato.median, ($r.scoop.median / $r.gelato.median)
+        }
+        $md | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
     }
 }
 
 if ($Prepare) {
     Reset-Tool $Tool $Prepare
+    exit 0
+}
+
+# Rebuild bench.json from the hyperfine files already in -Out, keeping its run details.
+if ($Summarize) {
+    $Out = (Resolve-Path $Out).Path
+    $old = Get-Content (Join-Path $Out 'bench.json') -Raw | ConvertFrom-Json
+    Write-Summary ([ordered]@{
+            date = $old.date; run = $old.run; machine = $old.machine
+            versions = $old.versions; apps = $old.apps
+        })
     exit 0
 }
 
@@ -122,15 +213,6 @@ foreach ($name in $tools) {
     Write-Host '::endgroup::'
 }
 
-$appList = $Apps -join ' '
-$benchmarks = @(
-    @{ name = 'list'; args = 'list'; runs = $Runs }
-    @{ name = 'search'; args = 'search ripgrep'; runs = $Runs }
-    @{ name = 'info'; args = 'info git'; runs = $Runs }
-    @{ name = 'install'; args = "install $appList"; runs = $SlowRuns; prepare = 'clean' }
-    @{ name = 'uninstall'; args = "uninstall $appList"; runs = $SlowRuns; prepare = 'installed' }
-)
-
 foreach ($bench in $benchmarks) {
     foreach ($name in $tools) {
         Write-Host "::group::$name $($bench.args)"
@@ -150,20 +232,11 @@ foreach ($bench in $benchmarks) {
         }
         hyperfine @hyperfine "$(Get-BenchCommand $name) $($bench.args)"
         if ($LASTEXITCODE -ne 0) { throw "hyperfine failed for $name $($bench.args)" }
+        # The timed command has to have done its job, or the time means nothing.
+        if ($bench.name -eq 'install') { Assert-State $name 'installed' }
+        if ($bench.name -eq 'uninstall') { Assert-State $name 'clean' }
         Write-Host '::endgroup::'
     }
-}
-
-$results = foreach ($bench in $benchmarks) {
-    $row = [ordered]@{ name = $bench.name; command = $bench.args }
-    foreach ($name in $tools) {
-        $r = (Get-Content (Join-Path $Out "$($bench.name)-$name.json") -Raw | ConvertFrom-Json).results[0]
-        $row[$name] = [ordered]@{
-            median = $r.median; mean = $r.mean; stddev = $r.stddev
-            min = $r.min; max = $r.max; runs = $r.times.Count
-        }
-    }
-    [pscustomobject]$row
 }
 
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -172,31 +245,16 @@ $runUrl = $null
 if ($env:GITHUB_RUN_ID) {
     $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
 }
-$summary = [ordered]@{
-    date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
-    run = $runUrl
-    machine = [ordered]@{
-        runner = 'GitHub Actions windows-latest'
-        image = "$env:ImageOS $env:ImageVersion".Trim()
-        cpu = $cpu.Name.Trim()
-        threads = $computer.NumberOfLogicalProcessors
-        memoryGb = [math]::Round($computer.TotalPhysicalMemory / 1GB)
-    }
-    versions = $versions
-    apps = $Apps
-    results = @($results)
-}
-$summary | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $Out 'bench.json')
-
-if ($env:GITHUB_STEP_SUMMARY) {
-    $md = @(
-        "## Gelato $($versions.gelato) vs Scoop $($versions.scoop)", '',
-        "$($summary.machine.cpu), $($summary.machine.threads) threads. Median of the timed runs; downloads cached.", '',
-        '| Command | Scoop | Gelato | Faster by |', '| --- | ---: | ---: | ---: |'
-    )
-    foreach ($r in $results) {
-        $md += '| `{0}` | {1:N3} s | {2:N3} s | {3:N1}x |' -f
-            $r.command, $r.scoop.median, $r.gelato.median, ($r.scoop.median / $r.gelato.median)
-    }
-    $md | Add-Content -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-}
+Write-Summary ([ordered]@{
+        date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+        run = $runUrl
+        machine = [ordered]@{
+            runner = 'GitHub Actions windows-latest'
+            image = "$env:ImageOS $env:ImageVersion".Trim()
+            cpu = $cpu.Name.Trim()
+            threads = $computer.NumberOfLogicalProcessors
+            memoryGb = [math]::Round($computer.TotalPhysicalMemory / 1GB)
+        }
+        versions = $versions
+        apps = $Apps
+    })
