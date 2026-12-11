@@ -4,6 +4,7 @@
 # runs `gelato setup`, which copies it to <scoop root>\apps\gelato\current, adds the shims
 # folder to PATH and adds the main bucket. No admin rights needed.
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 $target = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
     'aarch64-pc-windows-msvc'
@@ -11,7 +12,10 @@ $target = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITE
     'x86_64-pc-windows-msvc'
 }
 $name = "gelato-$target.zip"
-$release = Invoke-RestMethod 'https://api.github.com/repos/usegelato/gelato/releases/latest'
+$headers = @{}
+$token = if ($env:SCOOP_GH_TOKEN) { $env:SCOOP_GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { $null }
+if ($token) { $headers.Authorization = "Bearer $token" }
+$release = Invoke-RestMethod 'https://api.github.com/repos/usegelato/gelato/releases/latest' -Headers $headers
 $asset = $release.assets | Where-Object name -EQ $name
 if (-not $asset) { throw "release $($release.tag_name) has no $name" }
 if ($asset.digest -notmatch '^sha256:([0-9a-f]{64})$') { throw "no SHA-256 digest published for $name" }

@@ -83,7 +83,7 @@ pub fn plan_install(ctx: &Ctx, queries: &[String], options: Options) -> Result<V
             ));
             continue;
         }
-        planner.add(found, None, false)?;
+        planner.add(found, None, None, false)?;
     }
     Ok(planner.tasks)
 }
@@ -111,7 +111,12 @@ impl<'a> Planner<'a> {
     /// Plans an update of an installed app (plus any dependencies it now lacks). On error, the
     /// dependencies planned before it stay planned.
     pub fn update(&mut self, previous: Installed, found: Found) -> Result<()> {
-        self.add(found, Some(previous), false)
+        self.add(found, Some(previous), None, false)
+    }
+
+    /// Plans installing one app with an optional per-app architecture override and dependency flag.
+    pub fn install(&mut self, found: Found, arch: Option<Arch>, dependency: bool) -> Result<()> {
+        self.add(found, None, arch, dependency)
     }
 
     #[must_use]
@@ -119,13 +124,22 @@ impl<'a> Planner<'a> {
         self.tasks
     }
 
-    fn add(&mut self, found: Found, previous: Option<Installed>, dependency: bool) -> Result<()> {
+    fn add(
+        &mut self,
+        found: Found,
+        previous: Option<Installed>,
+        arch_override: Option<Arch>,
+        dependency: bool,
+    ) -> Result<()> {
         let key = found.name.to_ascii_lowercase();
-        if self
+        if let Some(existing) = self
             .tasks
-            .iter()
-            .any(|t| t.found.name.eq_ignore_ascii_case(&key))
+            .iter_mut()
+            .find(|t| t.found.name.eq_ignore_ascii_case(&key))
         {
+            if !dependency {
+                existing.dependency = false;
+            }
             return Ok(());
         }
         ensure!(
@@ -134,9 +148,10 @@ impl<'a> Planner<'a> {
             found.name
         );
         // An update keeps the architecture the app was installed with.
+        let requested_arch = arch_override.or(self.options.arch);
         let preferred = match previous.as_ref().and_then(|p| p.info.arch()) {
-            Some(arch) if self.options.arch.is_none() => arch,
-            _ => self.ctx.arch(self.options.arch)?,
+            Some(arch) if requested_arch.is_none() => arch,
+            _ => self.ctx.arch(requested_arch)?,
         };
         let arch = found
             .manifest
@@ -163,7 +178,7 @@ impl<'a> Planner<'a> {
         for dependency in dependencies(&self.ctx.layout, manifest, arch)? {
             let dep = lookup::find(self.ctx, &dependency)?;
             if Installed::read(&self.ctx.layout, &dep.name)?.is_none() {
-                self.add(dep, None, true)?;
+                self.add(dep, None, None, true)?;
             }
         }
         Ok(())
@@ -650,11 +665,18 @@ fn apply(
     };
     if let Some(previous) = &task.previous {
         // Its uninstaller can't be undone: check first that the swap will be able to move it.
+        // Only relink if `unlink` actually ran; otherwise existing persist links (or unsaved
+        // edits that broke a hard link) stay untouched.
+        let mut unlinked = false;
         let result = ensure_not_running(layout, name)
             .and_then(|()| ensure_movable(&app_dir).map_err(|err| in_use_error(layout, name, err)))
-            .and_then(|()| uninstall_hooks_and_unlink(ctx, previous, "update", &activity));
+            .and_then(|()| {
+                uninstall_hooks_and_unlink(ctx, previous, "update", &activity, &mut unlinked)
+            });
         if let Err(err) = result {
-            relink(ctx, previous);
+            if unlinked {
+                relink(ctx, previous);
+            }
             let _ = std::fs::remove_dir_all(&staging);
             return Err(err);
         }
@@ -868,6 +890,7 @@ fn integrate(
         cmd,
         manifest_json: &found.json,
         file_names,
+        urls: &fields.url,
     };
     let app = App {
         layout,
@@ -910,7 +933,8 @@ pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool, yes: bool) -> Result<(
         .map_err(|err| in_use_error(layout, &app.name, err.into()))?;
 
     let activity = output::activity(format!("{} {}", app.name, app.version()));
-    uninstall_hooks_and_unlink(ctx, app, "uninstall", &activity)?;
+    let mut unlinked = false;
+    uninstall_hooks_and_unlink(ctx, app, "uninstall", &activity, &mut unlinked)?;
     activity.step("removing files");
     rename_retrying(&app_dir, &trashed)
         .map_err(|err| in_use_error(layout, &app.name, err.into()))?;
@@ -923,7 +947,7 @@ pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool, yes: bool) -> Result<(
     }
     let fields = app.manifest.fields(arch);
     hand_over_commands(layout, &fields.bins().unwrap_or_default());
-    let cx = script_context(layout, app, arch, "uninstall");
+    let cx = script_context(layout, app, arch, "uninstall", &fields.url);
     hook(&activity, "post_uninstall", &fields.post_uninstall, &cx)?;
     if purge {
         let persist = layout.persist(&app.name);
@@ -941,7 +965,7 @@ pub fn uninstall(ctx: &Ctx, app: &Installed, purge: bool, yes: bool) -> Result<(
 /// confirmation (or immediately when `yes` is set). Non-interactive runs without `yes` only
 /// report what was found so nothing is deleted unexpectedly.
 fn purge_leftovers(layout: &Layout, app: &Installed, arch: Arch, yes: bool) -> Result<()> {
-    let still_installed = crate::installed::app_dirs(layout).unwrap_or_default();
+    let still_installed = Installed::all(layout).unwrap_or_default();
     let found = crate::leftovers::find(app, arch, &still_installed);
     if found.is_empty() {
         return Ok(());
@@ -1010,6 +1034,7 @@ fn uninstall_hooks_and_unlink(
     app: &Installed,
     cmd: &str,
     activity: &Activity,
+    unlinked: &mut bool,
 ) -> Result<()> {
     let layout = &ctx.layout;
     let arch = app.info.arch().unwrap_or_else(Arch::system);
@@ -1024,7 +1049,7 @@ fn uninstall_hooks_and_unlink(
         let found = found_for_installed(app);
         approve_scripts(&found, &fields, Some(&app.info))?;
     }
-    let cx = script_context(layout, app, arch, cmd);
+    let cx = script_context(layout, app, arch, cmd, &fields.url);
     hook(activity, "pre_uninstall", &fields.pre_uninstall, &cx)?;
     let linked = App {
         layout,
@@ -1040,6 +1065,7 @@ fn uninstall_hooks_and_unlink(
     activity.step("unlinking");
     {
         let _exclusive = exclusive();
+        *unlinked = true;
         linked.unlink()?;
     }
     if cmd == "update" {
@@ -1061,6 +1087,7 @@ fn script_context<'a>(
     app: &'a Installed,
     arch: Arch,
     cmd: &'a str,
+    urls: &'a [String],
 ) -> script::Context<'a> {
     script::Context {
         layout,
@@ -1072,6 +1099,7 @@ fn script_context<'a>(
         cmd,
         manifest_json: &app.json,
         file_names: &[],
+        urls,
     }
 }
 
@@ -1142,13 +1170,14 @@ fn run_installer(
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
     {
-        let mut c = Command::new("powershell.exe");
+        let mut c = Command::new(script::powershell(app.layout));
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&program);
         c
     } else {
         Command::new(&program)
     };
+    crate::env::apply_to(&mut command, app.layout);
     for arg in &args {
         // NSIS reads `/D=` raw: quoting a path with spaces would break it.
         if arg.starts_with("/D=") {

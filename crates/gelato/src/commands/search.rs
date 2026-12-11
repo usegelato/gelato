@@ -7,7 +7,7 @@ use crate::known;
 use crate::manifest::{List, Pair};
 use crate::output;
 
-/// Just what search shows; skips parsing (and validating) whole manifests.
+/// Just what search shows when inspecting `bin` entries; skips full manifest validation.
 #[derive(Deserialize)]
 struct Summary {
     version: String,
@@ -15,6 +15,12 @@ struct Summary {
     bin: List<Pair>,
     #[serde(default)]
     architecture: std::collections::BTreeMap<String, ArchBins>,
+}
+
+/// Even lighter parse when the app name itself already matched `pattern`.
+#[derive(Deserialize)]
+struct VersionOnly {
+    version: String,
 }
 
 #[derive(Deserialize)]
@@ -37,15 +43,33 @@ struct Hit {
 
 /// `search [query]`: a case-insensitive regex over app names and command names.
 pub fn run(ctx: &Ctx, query: Option<&str>, json: bool) -> Result<()> {
-    let pattern = regex::RegexBuilder::new(query.unwrap_or(""))
+    let raw = query.unwrap_or("");
+    let pattern = regex::RegexBuilder::new(raw)
         .case_insensitive(true)
         .build()?;
+    // Anchors/escapes (e.g. `^rg$`) match against command names, not the whole manifest blob.
+    let bytes_pattern = (!raw.contains(['^', '$', '\\']))
+        .then(|| {
+            regex::bytes::RegexBuilder::new(raw)
+                .case_insensitive(true)
+                .build()
+        })
+        .transpose()?;
     let buckets = Bucket::all(&ctx.layout)?;
-    // Buckets are independent: read them in parallel.
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    // Multi-bucket search already runs buckets in parallel with one `gix::open` each; only fan
+    // out inside a bucket when searching a single bucket, avoiding extra pack-index opens.
+    let workers_per_bucket = if buckets.len() == 1 {
+        cores.clamp(1, 4)
+    } else {
+        1
+    };
     let results: Vec<Result<Vec<Hit>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = buckets
             .iter()
-            .map(|bucket| scope.spawn(|| search(bucket, &pattern)))
+            .map(|bucket| {
+                scope.spawn(|| search(bucket, workers_per_bucket, &pattern, bytes_pattern.as_ref()))
+            })
             .collect();
         handles
             .into_iter()
@@ -98,45 +122,56 @@ pub fn run(ctx: &Ctx, query: Option<&str>, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn search(bucket: &Bucket, pattern: &regex::Regex) -> Result<Vec<Hit>> {
-    let mut rows = Vec::new();
-    for entry in bucket.manifests()? {
-        let Ok(summary) =
-            serde_json::from_str::<Summary>(entry.json.trim_start_matches('\u{feff}'))
-        else {
-            continue;
-        };
-        let bins = summary
-            .bin
-            .iter()
-            .chain(summary.architecture.values().flat_map(|a| a.bin.iter()));
-        let mut commands: Vec<String> = bins
-            .map(|pair| {
-                let (target, alias) = match pair {
-                    Pair::One(target) => (target.as_str(), None),
-                    Pair::Many(parts) => (parts.first().map_or("", String::as_str), parts.get(1)),
-                };
-                alias.cloned().unwrap_or_else(|| command_name(target))
-            })
-            .filter(|c| pattern.is_match(c))
-            .collect();
-        commands.dedup();
-        if pattern.is_match(&entry.name) || !commands.is_empty() {
-            let shown = if pattern.is_match(&entry.name) {
-                Vec::new()
-            } else {
-                commands
-            };
-            rows.push(Hit {
-                name: entry.name,
+fn search(
+    bucket: &Bucket,
+    max_workers: usize,
+    pattern: &regex::Regex,
+    bytes_pattern: Option<&regex::bytes::Regex>,
+) -> Result<Vec<Hit>> {
+    let bucket_name = bucket.name.as_str();
+    bucket.scan_matching(
+        max_workers,
+        &|name| pattern.is_match(name),
+        &|bytes| bytes_pattern.is_none_or(|p| p.is_match(bytes)),
+        &|name, bytes, name_hit| {
+            let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+            if name_hit {
+                let parsed = serde_json::from_slice::<VersionOnly>(body).ok()?;
+                return Some(Hit {
+                    name: name.to_owned(),
+                    version: Some(parsed.version),
+                    bucket: bucket_name.to_owned(),
+                    bucket_added: true,
+                    binaries: Vec::new(),
+                });
+            }
+            let summary = serde_json::from_slice::<Summary>(body).ok()?;
+            let bins = summary
+                .bin
+                .iter()
+                .chain(summary.architecture.values().flat_map(|a| a.bin.iter()));
+            let mut commands: Vec<String> = bins
+                .map(|pair| {
+                    let (target, alias) = match pair {
+                        Pair::One(target) => (target.as_str(), None),
+                        Pair::Many(parts) => {
+                            (parts.first().map_or("", String::as_str), parts.get(1))
+                        }
+                    };
+                    alias.cloned().unwrap_or_else(|| command_name(target))
+                })
+                .filter(|c| pattern.is_match(c))
+                .collect();
+            commands.dedup();
+            (!commands.is_empty()).then(|| Hit {
+                name: name.to_owned(),
                 version: Some(summary.version),
-                bucket: bucket.name.clone(),
+                bucket: bucket_name.to_owned(),
                 bucket_added: true,
-                binaries: shown,
-            });
-        }
-    }
-    Ok(rows)
+                binaries: commands,
+            })
+        },
+    )
 }
 
 fn command_name(target: &str) -> String {

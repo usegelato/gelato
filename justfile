@@ -42,7 +42,7 @@ release:
 dist target=host:
     cargo build --workspace --profile dist --target {{target}}
     New-Item -ItemType Directory -Force target/artifacts | Out-Null
-    Compress-Archive -Force -Path target/{{target}}/dist/gelato.exe, target/{{target}}/dist/gelato-shim.exe -DestinationPath target/artifacts/gelato-{{target}}.zip
+    Compress-Archive -Force -Path target/{{target}}/dist/gelato.exe, target/{{target}}/dist/gelato-shim.exe, target/{{target}}/dist/gelato-shim-gui.exe -DestinationPath target/artifacts/gelato-{{target}}.zip
     "sha256 " + (Get-FileHash target/artifacts/gelato-{{target}}.zip).Hash.ToLower() + "  target/artifacts/gelato-{{target}}.zip"
 
 # Install the git hooks

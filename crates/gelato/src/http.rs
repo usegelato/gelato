@@ -25,7 +25,10 @@ impl Http {
     pub fn new(config: &Config) -> Result<Self> {
         let mut builder = Client::builder()
             .user_agent(user_agent())
-            .connect_timeout(Duration::from_secs(30));
+            .connect_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(15))
+            .tcp_keepalive_interval(Duration::from_secs(5))
+            .tcp_keepalive_retries(3);
         match config.get_str("proxy") {
             Some("none") => builder = builder.no_proxy(),
             Some(proxy) if proxy != "default" => builder = builder.proxy(scoop_proxy(proxy)?),
@@ -45,6 +48,7 @@ impl Http {
     pub fn get_text(&self, url: &str) -> Result<String> {
         let response = self
             .request(url, &BTreeMap::new())
+            .timeout(Duration::from_secs(30))
             .send()?
             .error_for_status()?;
         Ok(response.text()?)
@@ -113,6 +117,12 @@ impl Http {
             .with_context(|| format!("can't download {url}"))
             .map_err(Failure::transient)?;
         let status = response.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && partial.written > 0 {
+            partial.restart().map_err(Failure::permanent)?;
+            return Err(Failure::transient(anyhow!(
+                "can't resume {url}: {status}; restarting download"
+            )));
+        }
         if !status.is_success() {
             let retry = status.is_server_error()
                 || [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS].contains(&status);

@@ -8,10 +8,13 @@ use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::install::{self, Options};
 use crate::installed::Installed;
+use crate::lookup;
 use crate::manifest::Arch;
 use crate::output;
+use crate::schedule::{self, Schedule};
 
 const HELD: &str = "Held package";
+const DEPENDENCY: &str = "Dependency";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -28,7 +31,7 @@ struct AppEntry {
     version: String,
     #[serde(default)]
     source: String,
-    /// Comma-separated flags: "Held package", an architecture other than the machine's.
+    /// Comma-separated flags: "Held package", "Dependency", or an architecture other than the machine's.
     #[serde(default)]
     info: String,
 }
@@ -59,6 +62,9 @@ pub fn export(ctx: &Ctx, with_config: bool) -> Result<()> {
             let mut info = Vec::new();
             if app.info.hold {
                 info.push(HELD.to_owned());
+            }
+            if app.info.dependency {
+                info.push(DEPENDENCY.to_owned());
             }
             if let Some(arch) = app.info.arch().filter(|a| *a != Arch::system()) {
                 info.push(arch.as_str().to_owned());
@@ -96,64 +102,119 @@ pub fn import(ctx: &Ctx, path: &str) -> Result<()> {
         .with_context(|| format!("{path} isn't a scoopfile"))?;
     let _lock = ctx.layout.lock()?;
 
+    let mut auto_update = None;
     if let Some(values) = file.config {
         let mut config = Config::load()?;
         for (key, value) in values {
-            let value = match value {
-                serde_json::Value::String(s) => s,
-                other => other.to_string(),
-            };
-            config.set(&key, &value);
+            if key.eq_ignore_ascii_case("auto_update") {
+                auto_update = Some(match &value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                });
+            }
+            config.set_value(&key, value);
         }
         config.save()?;
     }
-    for bucket in &file.buckets {
-        if Bucket::find(&ctx.layout, &bucket.name)?.is_none() {
-            Bucket::add(&ctx.layout, &bucket.name, &bucket.source)
-                .with_context(|| format!("can't add bucket '{}'", bucket.name))?;
-            output::change(&output::Change::Added, &bucket.name, "bucket");
-        }
+    // Reload context so imported `trusted_buckets`, `default_architecture`, etc. take effect now.
+    let ctx = Ctx::new()?;
+    if let Some(value) = auto_update {
+        let schedule = Schedule::parse(&value)?;
+        schedule::apply(&ctx, schedule)?;
     }
 
-    let mut failed = 0;
+    import_buckets(&ctx, &file.buckets)?;
+
+    let options = Options {
+        use_cache: true,
+        check_hash: true,
+        independent: false,
+        arch: None,
+    };
+    let mut planner = install::Planner::new(&ctx, options);
+    let mut to_hold = Vec::new();
+    let mut unplanned = 0usize;
     for app in &file.apps {
         let flags: Vec<&str> = app.info.split(", ").collect();
         let arch = flags.iter().find_map(|f| Arch::parse(f).ok());
+        let is_dep = flags.contains(&DEPENDENCY);
+        if flags.contains(&HELD) {
+            to_hold.push(app.name.clone());
+        }
         let query = match app.source.as_str() {
             "" => app.name.clone(),
             s if Bucket::find(&ctx.layout, s)?.is_some() => format!("{s}/{}", app.name),
             s if s.contains("://") || s.to_ascii_lowercase().ends_with(".json") => s.to_owned(),
             _ => app.name.clone(),
         };
-        let options = Options {
-            use_cache: true,
-            check_hash: true,
-            independent: false,
-            arch,
-        };
-        let result = install::plan_install(ctx, &[query], options).and_then(|tasks| {
-            let wanted = tasks.len();
-            if install::run(ctx, tasks, options)? < wanted {
-                bail!("install failed");
+        let result = lookup::find(&ctx, &query).and_then(|found| {
+            if let Some(mut installed) = Installed::read(&ctx.layout, &found.name)? {
+                if installed.info.dependency && !is_dep {
+                    installed.info.dependency = false;
+                    installed.save_info()?;
+                }
+                return Ok(());
             }
-            if flags.contains(&HELD) {
-                let mut installed = Installed::get(&ctx.layout, &app.name)?;
-                installed.info.hold = true;
-                installed.save_info()?;
-            }
-            Ok(())
+            planner.install(found, arch, is_dep)
         });
         if let Err(err) = result {
-            failed += 1;
+            unplanned += 1;
             output::error(&err.context(format!("couldn't import '{}'", app.name)));
         }
     }
+
+    let tasks = planner.into_tasks();
+    let planned_count = tasks.len();
+    let done = install::run(&ctx, tasks, options)?;
+    for name in &to_hold {
+        if let Some(mut installed) = Installed::read(&ctx.layout, name)?
+            && !installed.info.hold
+        {
+            installed.info.hold = true;
+            installed.save_info()?;
+        }
+    }
+
+    let failed = unplanned + (planned_count - done);
     if failed > 0 {
         bail!(
-            "{} of {} failed",
-            failed,
+            "{failed} of {} failed",
             output::count(file.apps.len(), "app")
         );
+    }
+    Ok(())
+}
+
+/// Clones any buckets listed in the scoopfile that aren't added yet, in parallel.
+fn import_buckets(ctx: &Ctx, buckets: &[BucketEntry]) -> Result<()> {
+    let missing: Vec<&BucketEntry> = buckets
+        .iter()
+        .filter(|b| Bucket::find(&ctx.layout, &b.name).ok().flatten().is_none())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let layout = &ctx.layout;
+    let results: Vec<(&str, Result<Bucket>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = missing
+            .iter()
+            .map(|bucket| {
+                let bar = output::spinner(format!("Cloning {}", bucket.name));
+                scope.spawn(move || {
+                    let res = Bucket::add(layout, &bucket.name, &bucket.source);
+                    bar.finish_and_clear();
+                    (bucket.name.as_str(), res)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("bucket clone panicked"))
+            .collect()
+    });
+    for (name, res) in results {
+        res.with_context(|| format!("can't add bucket '{name}'"))?;
+        output::change(&output::Change::Added, name, "bucket");
     }
     Ok(())
 }

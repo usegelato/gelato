@@ -56,6 +56,7 @@ gelato status --json              # list, info, search and which also print JSON
 gelato uninstall ripgrep --purge  # remove an app and its settings
 gelato export > apps.json         # save your setup...
 gelato import apps.json           # ...and restore it on another machine
+gelato completions powershell     # generate shell tab completions
 ```
 
 Run `gelato help` or `gelato <command> --help` for the full list. Not supported yet:

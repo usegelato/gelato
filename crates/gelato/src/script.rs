@@ -4,11 +4,12 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 
 use anyhow::{Context as _, Result, bail};
 use sha2::{Digest, Sha256};
 
+use crate::env;
 use crate::layout::Layout;
 use crate::manifest::Arch;
 use crate::output;
@@ -29,6 +30,8 @@ pub struct Context<'a> {
     pub manifest_json: &'a str,
     /// Downloaded file names, for `$fname`.
     pub file_names: &'a [String],
+    /// Architecture-resolved download URLs, for `$url`.
+    pub urls: &'a [String],
 }
 
 /// Runs one hook's script lines. Does nothing if there are none.
@@ -41,11 +44,13 @@ pub fn run(hook: &str, lines: &[String], cx: &Context<'_>) -> Result<()> {
         .tempdir()?;
     let script = work.path().join("script.ps1");
     let manifest = work.path().join("manifest.json");
+    let env_changed = work.path().join("env-changed");
     // A BOM makes Windows PowerShell read the file as UTF-8.
     std::fs::write(&script, format!("\u{feff}{PRELUDE}\r\n{}", wrap(lines)))?;
     std::fs::write(&manifest, cx.manifest_json)?;
 
-    let mut command = Command::new(powershell());
+    let mut command = Command::new(powershell(cx.layout));
+    env::apply_to(&mut command, cx.layout);
     command
         .args([
             "-NoProfile",
@@ -65,11 +70,16 @@ pub fn run(hook: &str, lines: &[String], cx: &Context<'_>) -> Result<()> {
         .env("GELATO_ROOT", &cx.layout.root)
         .env("GELATO_CACHE", &cx.layout.cache)
         .env("GELATO_FNAME", cx.file_names.join("|"))
+        .env("GELATO_URL", cx.urls.join("|"))
         .env("GELATO_MANIFEST", &manifest)
+        .env("GELATO_ENV_CHANGED_FILE", &env_changed)
         .env("GELATO_EXE", std::env::current_exe()?)
         .env("GELATO_CWD", std::env::current_dir()?);
     let status = run_showing_output(&mut command, &format!("{hook} script for {}", cx.app))
         .context("can't start PowerShell")?;
+    if env_changed.is_file() {
+        env::mark_changed();
+    }
     if !status.success() {
         bail!("{hook} script for '{}' failed ({status})", cx.app);
     }
@@ -136,14 +146,25 @@ pub fn run_showing_output(command: &mut Command, title: &str) -> std::io::Result
     Ok(status)
 }
 
-/// PowerShell 7 if installed, else Windows PowerShell.
-fn powershell() -> PathBuf {
-    let pwsh = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("pwsh.exe"))
-            .find(|p| p.is_file())
-    });
-    pwsh.unwrap_or_else(|| PathBuf::from("powershell.exe"))
+/// PowerShell 7 if installed (in Scoop or on PATH), else Windows PowerShell.
+#[must_use]
+pub fn powershell(layout: &Layout) -> PathBuf {
+    static ON_PATH: OnceLock<PathBuf> = OnceLock::new();
+    let scoop_pwsh = layout.current("pwsh").join("pwsh.exe");
+    if scoop_pwsh.is_file() {
+        return scoop_pwsh;
+    }
+    ON_PATH
+        .get_or_init(|| {
+            std::env::var_os("PATH")
+                .and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|dir| dir.join("pwsh.exe"))
+                        .find(|p| p.is_file())
+                })
+                .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+        })
+        .clone()
 }
 
 /// A digest of all scripts, to remember which ones the user approved.
@@ -175,15 +196,19 @@ mod tests {
             cmd: "install",
             manifest_json: r#"{"version":"1.0","description":"d"}"#,
             file_names: &["a.zip".to_owned()],
+            urls: &["https://example.com/a.zip".to_owned()],
         };
         let lines = vec![
-            r#"Set-Content "$dir\out.txt" "$app|$version|$architecture|$bucket|$fname|$($manifest.description)|$(appdir $app)""#
+            r#"Set-Content "$dir\out.txt" "$app|$version|$architecture|$bucket|$fname|$url|$($manifest.description)|$(appdir $app)""#
                 .to_owned(),
         ];
         run("post_install", &lines, &cx).unwrap();
         let out = std::fs::read_to_string(dir.join("out.txt")).unwrap();
         let app_dir = layout.app("demo").display().to_string();
-        assert_eq!(out.trim(), format!("demo|1.0|64bit|main|a.zip|d|{app_dir}"));
+        assert_eq!(
+            out.trim(),
+            format!("demo|1.0|64bit|main|a.zip|https://example.com/a.zip|d|{app_dir}")
+        );
         assert!(run("pre_install", &["throw 'boom'".to_owned()], &cx).is_err());
 
         // `break` outside a loop aborts, as in Scoop; inside the script's own loop it doesn't.

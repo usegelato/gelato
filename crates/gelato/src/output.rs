@@ -8,12 +8,19 @@
 
 use std::fmt::Display;
 use std::io::Write as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use owo_colors::OwoColorize;
+
+/// Maximum log file size before older entries are trimmed.
+const MAX_LOG_BYTES: u64 = 64 * 1024;
+const KEEP_LOG_BYTES: usize = 32 * 1024;
+
+static LOG_FILE: OnceLock<Mutex<anstream::StripStream<std::fs::File>>> = OnceLock::new();
 
 static VERBOSITY: AtomicU8 = AtomicU8::new(NORMAL);
 const QUIET: u8 = 0;
@@ -49,6 +56,34 @@ pub fn set_unattended() {
     UNATTENDED.store(true, Ordering::Relaxed);
 }
 
+/// Mirrors status lines, warnings and errors (stripped of ANSI codes) to `path`, capping the
+/// file size so scheduled updates leave a bounded audit trail.
+pub fn log_to(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOG_BYTES)
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let start = bytes.len().saturating_sub(KEEP_LOG_BYTES);
+        let cut = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(start, |i| start + i + 1);
+        let _ = std::fs::write(path, &bytes[cut..]);
+    }
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let mut stream = anstream::StripStream::new(file);
+        let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(stream, "=== {now} ===");
+        let _ = LOG_FILE.set(Mutex::new(stream));
+    }
+}
+
 /// Whether gelato may ask the user a question: someone is at a terminal.
 #[must_use]
 pub fn can_ask() -> bool {
@@ -66,8 +101,13 @@ pub fn verbose() -> bool {
     VERBOSITY.load(Ordering::Relaxed) == VERBOSE
 }
 
-/// Prints a line to stderr above any bars.
+/// Prints a line to stderr above any bars (and mirrors to the log file when enabled).
 fn line(text: impl Display) {
+    if let Some(log) = LOG_FILE.get()
+        && let Ok(mut stream) = log.lock()
+    {
+        let _ = writeln!(stream, "{text}");
+    }
     BARS.suspend(|| anstream::eprintln!("{text}"));
 }
 

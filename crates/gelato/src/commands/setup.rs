@@ -3,13 +3,13 @@ use anyhow::{Context, Result};
 use crate::bucket::{Bucket, known_url};
 use crate::ctx::Ctx;
 use crate::layout::Layout;
-use crate::link::{create_shim, is_within};
+use crate::link::{create_shim, is_within, write_exe_replacing};
 use crate::output::{self, Change};
 
-const FILES: [&str; 2] = ["gelato.exe", "gelato-shim.exe"];
+const FILES: [&str; 3] = ["gelato.exe", "gelato-shim.exe", "gelato-shim-gui.exe"];
 
 /// `setup`: copies gelato into `apps\gelato\current`, shims it onto PATH and adds the main
-/// bucket. Safe to run again (also repairs a missing PATH entry).
+/// bucket. Safe to run again (also repairs a missing PATH entry or running shims).
 pub fn run(ctx: &Ctx) -> Result<()> {
     let layout = &ctx.layout;
     let _lock = layout.lock()?;
@@ -19,7 +19,9 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     if !is_within(&exe, &layout.app("gelato")) {
         std::fs::create_dir_all(&home)?;
         for file in FILES {
-            std::fs::copy(from.join(file), home.join(file))
+            let bytes = std::fs::read(from.join(file))
+                .with_context(|| format!("can't read {file} from {}", from.display()))?;
+            write_exe_replacing(&home.join(file), &bytes)
                 .with_context(|| format!("can't copy {file} to {}", home.display()))?;
         }
     }

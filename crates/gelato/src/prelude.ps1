@@ -21,7 +21,9 @@ $bucketsdir = "$scoopdir\buckets"
 $fname = @($env:GELATO_FNAME -split '\|' | Where-Object { $_ })
 if ($fname.Count -eq 1) { $fname = $fname[0] }
 $manifest = Get-Content -Raw -LiteralPath $env:GELATO_MANIFEST | ConvertFrom-Json
-$url = $manifest.url
+$url = @($env:GELATO_URL -split '\|' | Where-Object { $_ })
+if ($url.Count -eq 1) { $url = $url[0] }
+elseif ($url.Count -eq 0) { $url = $manifest.url }
 
 function info($msg) { Write-Host "INFO  $msg" -ForegroundColor DarkGray }
 function warn($msg) { Write-Host "WARN  $msg" -ForegroundColor DarkYellow }
@@ -330,14 +332,11 @@ function Get-EnvVar {
     $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 }
 function Publish-EnvVar {
-    if (-not ('Win32.NativeMethods' -as [Type])) {
-        Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @'
-[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
-'@
+    # Signal gelato to perform one native WM_SETTINGCHANGE broadcast at exit instead of
+    # compiling inline C# with Add-Type in every PowerShell hook.
+    if ($env:GELATO_ENV_CHANGED_FILE) {
+        Set-Content -LiteralPath $env:GELATO_ENV_CHANGED_FILE -Value '1'
     }
-    $result = [UIntPtr]::Zero
-    [Win32.NativeMethods]::SendMessageTimeout([IntPtr] 0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref] $result) | Out-Null
 }
 function Set-EnvVar {
     param([string] $Name, [string] $Value, [switch] $Global)

@@ -66,7 +66,7 @@ impl App<'_> {
             let shims = self.layout.shims();
             std::fs::create_dir_all(&shims)?;
             env::add_path(&[shims.display().to_string()], false)?;
-            let mut launcher_cache = None;
+            let mut launcher_cache = LauncherCache::default();
             for bin in &bins {
                 self.create_shim_cached(bin, &mut launcher_cache)?;
             }
@@ -137,11 +137,11 @@ impl App<'_> {
         let shims = self.layout.shims();
         std::fs::create_dir_all(&shims)?;
         env::add_path(&[shims.display().to_string()], false)?;
-        let mut launcher_cache = None;
+        let mut launcher_cache = LauncherCache::default();
         self.create_shim_cached(bin, &mut launcher_cache)
     }
 
-    fn create_shim_cached(&self, bin: &Bin, launcher_cache: &mut Option<Vec<u8>>) -> Result<()> {
+    fn create_shim_cached(&self, bin: &Bin, launcher_cache: &mut LauncherCache) -> Result<()> {
         let target = self.dir.join(&bin.target);
         let target = if target.is_file() {
             target
@@ -229,6 +229,15 @@ impl App<'_> {
         for entry in entries {
             let source = self.dir.join(&entry.source);
             let target = persist_dir.join(&entry.target);
+            // Already linked (e.g. a partial relink): nothing to move or replace.
+            if target.exists()
+                && ((target.is_dir() && junction::exists(&source).unwrap_or(false))
+                    || (target.is_file()
+                        && source.is_file()
+                        && is_linked(&source, &target).unwrap_or(false)))
+            {
+                continue;
+            }
             if target.exists() {
                 if source.exists() {
                     let original = PathBuf::from(format!("{}.original", source.display()));
@@ -362,26 +371,76 @@ pub fn shortcut_folder() -> Result<PathBuf> {
     Ok(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Scoop Apps"))
 }
 
-/// The shim launcher shipped next to gelato.exe.
-fn shim_exe() -> Result<PathBuf> {
+/// A shim launcher shipped next to gelato.exe (`gelato-shim.exe` or `gelato-shim-gui.exe`).
+fn shim_exe(gui: bool) -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    let shim = exe.with_file_name("gelato-shim.exe");
+    let name = if gui {
+        "gelato-shim-gui.exe"
+    } else {
+        "gelato-shim.exe"
+    };
+    let shim = exe.with_file_name(name);
     if shim.is_file() {
         Ok(shim)
     } else {
-        bail!("gelato-shim.exe is missing next to {}", exe.display())
+        bail!("{name} is missing next to {}", exe.display())
     }
 }
 
-/// Rewrites every program shim (an `.exe` next to a `.shim` file) with the launcher at
-/// `launcher`, so a fixed launcher reaches the shims made before. Each keeps the subsystem its
-/// target needs. A shim that is running is renamed aside first (Windows allows that for a
+#[derive(Default)]
+struct LauncherCache {
+    console: Option<Vec<u8>>,
+    gui: Option<Vec<u8>>,
+}
+
+impl LauncherCache {
+    fn get(&mut self, gui: bool) -> Result<&[u8]> {
+        let slot = if gui {
+            &mut self.gui
+        } else {
+            &mut self.console
+        };
+        if let Some(bytes) = slot {
+            return Ok(bytes);
+        }
+        let bytes = std::fs::read(shim_exe(gui)?)?;
+        Ok(slot.insert(bytes))
+    }
+}
+
+/// Writes `bytes` to `exe`, skipping unchanged files and renaming a running executable aside
+/// to `<exe>.old` first when Windows refuses an in-place overwrite.
+pub fn write_exe_replacing(exe: &Path, bytes: &[u8]) -> Result<bool> {
+    let aside = PathBuf::from(format!("{}.old", exe.display()));
+    let _ = std::fs::remove_file(&aside);
+    if std::fs::read(exe).is_ok_and(|current| current == bytes) {
+        return Ok(false);
+    }
+    if std::fs::write(exe, bytes).is_err() {
+        std::fs::rename(exe, &aside)
+            .and_then(|()| std::fs::write(exe, bytes))
+            .with_context(|| format!("can't write {}", exe.display()))?;
+    }
+    Ok(true)
+}
+
+/// Rewrites every program shim (an `.exe` next to a `.shim` file) with the launchers in
+/// `launcher_dir`, so a fixed launcher reaches the shims made before. Each keeps the subsystem
+/// its target needs. A shim that is running is renamed aside first (Windows allows that for a
 /// running program); those leftovers go with the next refresh. Returns how many changed.
-pub fn refresh_shims(layout: &Layout, launcher: &Path) -> Result<usize> {
-    let console =
-        std::fs::read(launcher).with_context(|| format!("can't read {}", launcher.display()))?;
-    let mut gui = console.clone();
-    set_gui_subsystem(&mut gui);
+pub fn refresh_shims(layout: &Layout, launcher_dir: &Path) -> Result<usize> {
+    let console = std::fs::read(launcher_dir.join("gelato-shim.exe")).with_context(|| {
+        format!(
+            "can't read {}",
+            launcher_dir.join("gelato-shim.exe").display()
+        )
+    })?;
+    let gui = std::fs::read(launcher_dir.join("gelato-shim-gui.exe")).with_context(|| {
+        format!(
+            "can't read {}",
+            launcher_dir.join("gelato-shim-gui.exe").display()
+        )
+    })?;
     let Ok(entries) = std::fs::read_dir(layout.shims()) else {
         return Ok(0);
     };
@@ -403,45 +462,41 @@ pub fn refresh_shims(layout: &Layout, launcher: &Path) -> Result<usize> {
         }
         let gui_target = shim_target(&shim_file).map_or_else(|| is_gui(&path), |t| is_gui(&t));
         let wanted = if gui_target { &gui } else { &console };
-        if std::fs::read(&path).is_ok_and(|current| current == *wanted) {
-            continue;
+        if write_exe_replacing(&path, wanted)? {
+            refreshed += 1;
         }
-        if std::fs::write(&path, wanted).is_err() {
-            let aside = PathBuf::from(format!("{}.old", path.display()));
-            let _ = std::fs::remove_file(&aside);
-            std::fs::rename(&path, &aside)
-                .and_then(|()| std::fs::write(&path, wanted))
-                .with_context(|| format!("can't write {}", path.display()))?;
-        }
-        refreshed += 1;
     }
     Ok(refreshed)
 }
 
 /// Writes `exe` (and the `.shim` next to it) to run `target` with `args` without a console
-/// window: a copy of the launcher marked as a GUI program, which starts console programs
-/// without one. For gelato's scheduled updates; it lives outside the shims folder, so
-/// [`refresh_shims`] doesn't make it a console program again.
+/// window, using the pre-built GUI launcher (`gelato-shim-gui.exe`), which starts console
+/// programs with `CREATE_NO_WINDOW`.
 pub fn write_hidden_launcher(exe: &Path, target: &Path, args: &str) -> Result<()> {
-    let mut launcher = std::fs::read(shim_exe()?)?;
-    set_gui_subsystem(&mut launcher);
+    let launcher = std::fs::read(shim_exe(true)?)?;
     if let Some(dir) = exe.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // A launcher that just ran, or that a virus scanner is reading, can't be overwritten but
-    // can be renamed aside.
-    let aside = PathBuf::from(format!("{}.old", exe.display()));
-    let _ = std::fs::remove_file(&aside);
-    let unchanged = std::fs::read(exe).is_ok_and(|current| current == launcher);
-    if !unchanged && std::fs::write(exe, &launcher).is_err() {
-        std::fs::rename(exe, &aside)
-            .and_then(|()| std::fs::write(exe, &launcher))
-            .with_context(|| format!("can't write {}", exe.display()))?;
-    }
+    write_exe_replacing(exe, &launcher)?;
     std::fs::write(
         exe.with_extension("shim"),
         format!("path = \"{}\"\r\nargs = {args}\r\n", target.display()),
     )?;
+    Ok(())
+}
+
+/// Refreshes the GUI launcher binary at `exe` (if it exists) from `launcher_dir`.
+pub fn refresh_hidden_launcher(exe: &Path, launcher_dir: &Path) -> Result<()> {
+    if !exe.is_file() {
+        return Ok(());
+    }
+    let gui = std::fs::read(launcher_dir.join("gelato-shim-gui.exe")).with_context(|| {
+        format!(
+            "can't read {}",
+            launcher_dir.join("gelato-shim-gui.exe").display()
+        )
+    })?;
+    write_exe_replacing(exe, &gui)?;
     Ok(())
 }
 
@@ -450,7 +505,7 @@ pub fn create_shim(layout: &Layout, name: &str, target: &Path, args: Option<&str
     let shims = layout.shims();
     std::fs::create_dir_all(&shims)?;
     env::add_path(&[shims.display().to_string()], false)?;
-    let mut launcher_cache = None;
+    let mut launcher_cache = LauncherCache::default();
     write_shim(layout, name, target, args, &mut launcher_cache)
 }
 
@@ -459,7 +514,7 @@ fn write_shim(
     name: &str,
     target: &Path,
     args: Option<&str>,
-    launcher_cache: &mut Option<Vec<u8>>,
+    launcher_cache: &mut LauncherCache,
 ) -> Result<()> {
     let shims = layout.shims();
     let base = shims.join(name);
@@ -473,16 +528,10 @@ fn write_shim(
 
     match ext.as_str() {
         "exe" | "com" => {
+            remove_stale_shims(&base, &["cmd", "ps1", ""])?;
             let exe = with_ext("exe");
-            let base_bytes = match launcher_cache {
-                Some(bytes) => bytes,
-                None => launcher_cache.insert(std::fs::read(shim_exe()?)?),
-            };
-            let mut shim = base_bytes.clone();
-            if is_gui(target) {
-                set_gui_subsystem(&mut shim);
-            }
-            std::fs::write(&exe, shim).with_context(|| format!("can't write {}", exe.display()))?;
+            let bytes = launcher_cache.get(is_gui(target))?;
+            write_exe_replacing(&exe, bytes)?;
             let mut text = format!("path = \"{path}\"\r\n");
             if !args.is_empty() {
                 let _ = write!(text, "args = {args}\r\n");
@@ -490,6 +539,7 @@ fn write_shim(
             std::fs::write(with_ext("shim"), text)?;
         }
         "bat" | "cmd" => {
+            remove_stale_shims(&base, &["exe", "shim", "ps1"])?;
             std::fs::write(
                 with_ext("cmd"),
                 format!("@rem {path}\r\n@\"{path}\" {args} %*"),
@@ -502,6 +552,7 @@ fn write_shim(
             )?;
         }
         "ps1" => {
+            remove_stale_shims(&base, &["exe", "shim"])?;
             std::fs::write(
                 with_ext("ps1"),
                 format!(
@@ -522,6 +573,7 @@ fn write_shim(
             )?;
         }
         "jar" => {
+            remove_stale_shims(&base, &["exe", "shim", "ps1"])?;
             let dir = target.parent().map_or_default(|d| d.display().to_string());
             std::fs::write(
                 with_ext("cmd"),
@@ -533,6 +585,7 @@ fn write_shim(
             )?;
         }
         "py" => {
+            remove_stale_shims(&base, &["exe", "shim", "ps1"])?;
             std::fs::write(
                 with_ext("cmd"),
                 format!("@rem {path}\r\n@python \"{path}\" {args} %*"),
@@ -543,6 +596,7 @@ fn write_shim(
             )?;
         }
         _ => {
+            remove_stale_shims(&base, &["exe", "shim", "ps1"])?;
             std::fs::write(
                 with_ext("cmd"),
                 format!("@rem {path}\r\n@bash \"{path}\" {args} %*"),
@@ -552,6 +606,18 @@ fn write_shim(
                 format!("#!/bin/sh\n# {path}\n\"{path}\" {args} \"$@\""),
             )?;
         }
+    }
+    Ok(())
+}
+
+fn remove_stale_shims(base: &Path, exts: &[&str]) -> Result<()> {
+    for ext in exts {
+        let file = if ext.is_empty() {
+            base.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}.{ext}", base.display()))
+        };
+        remove_file_if_exists(&file)?;
     }
     Ok(())
 }
@@ -666,14 +732,6 @@ fn is_gui(target: &Path) -> bool {
     };
     head.truncate(n);
     subsystem_offset(&head).and_then(|o| head.get(o..o + 2)) == Some(&[2, 0])
-}
-
-/// Makes a shim a Windows GUI program, so launching a GUI app doesn't open a console.
-fn set_gui_subsystem(pe: &mut [u8]) {
-    if let Some(offset) = subsystem_offset(pe) {
-        pe[offset] = 2;
-        pe[offset + 1] = 0;
-    }
 }
 
 fn ensure_in_psmodulepath(modules: &Path) -> Result<()> {
@@ -818,12 +876,18 @@ mod tests {
     }
 
     #[test]
-    fn patches_pe_subsystem() {
+    fn detects_pe_subsystem_and_replaces_exe() {
+        let tmp = tempfile::tempdir().unwrap();
         let mut pe = vec![0u8; 0x200];
         pe[0x3c] = 0x80;
         pe[0x80..0x84].copy_from_slice(b"PE\0\0");
         pe[0x80 + 0x5c] = 3;
-        set_gui_subsystem(&mut pe);
-        assert_eq!(pe[0x80 + 0x5c], 2);
+        let console = tmp.path().join("c.exe");
+        std::fs::write(&console, &pe).unwrap();
+        assert!(!is_gui(&console));
+        pe[0x80 + 0x5c] = 2;
+        assert!(write_exe_replacing(&console, &pe).unwrap());
+        assert!(is_gui(&console));
+        assert!(!write_exe_replacing(&console, &pe).unwrap());
     }
 }

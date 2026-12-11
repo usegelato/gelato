@@ -54,6 +54,13 @@ pub enum Command {
         cache: bool,
     },
 
+    /// Generate shell tab-completion scripts
+    Completions {
+        /// Target shell (powershell, bash, zsh, fish, elvish)
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
     /// Get or set configuration values: `config`, `config <name> [<value>]`, `config rm <name>`
     Config {
         name: Option<String>,

@@ -270,3 +270,88 @@ fn scripts_change_the_environment_they_name() {
             .any(|p| p.eq_ignore_ascii_case(&tools))
     );
 }
+
+#[test]
+fn failed_pre_uninstall_does_not_clobber_persisted_files() {
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let (url1, hash1) = world.serve("/p1.zip", zip(&[("settings.ini", b"default")]));
+    world.manifest(
+        "local",
+        "p",
+        &json!({
+            "version": "1",
+            "url": url1,
+            "hash": hash1,
+            "persist": "settings.ini",
+            "pre_uninstall": "throw 'stop before unlink'"
+        }),
+    );
+    world.ok(&["install", "p"]);
+    // Simulate an app saving atomically, breaking the hard link with newer content.
+    let staged = world.current("p").join("settings.ini.tmp");
+    std::fs::write(&staged, "newer user edit").unwrap();
+    std::fs::rename(&staged, world.current("p").join("settings.ini")).unwrap();
+
+    let (url2, hash2) = world.serve("/p2.zip", zip(&[("settings.ini", b"v2")]));
+    world.manifest(
+        "local",
+        "p",
+        &json!({ "version": "2", "url": url2, "hash": hash2, "persist": "settings.ini" }),
+    );
+    world.fails(&["update", "p"]);
+    assert_eq!(
+        std::fs::read_to_string(world.current("p").join("settings.ini")).unwrap(),
+        "newer user edit",
+        "pre_uninstall failure before unlink must not revert or rename user edits"
+    );
+    assert!(!world.current("p").join("settings.ini.original").exists());
+}
+
+#[test]
+fn scripts_see_arch_url_and_session_env_and_test_registry_key() {
+    let world = World::new();
+    world.set_config("trusted_buckets", json!(["local"]));
+    let (dep_url, dep_hash) =
+        world.serve("/dep.zip", zip(&[("depcmd.cmd", b"@echo from-dep\r\n")]));
+    world.manifest(
+        "local",
+        "dep",
+        &json!({
+            "version": "1",
+            "url": dep_url,
+            "hash": dep_hash,
+            "bin": "depcmd.cmd",
+            "env_set": { "GELATO_DEP_VAR": "from-session" }
+        }),
+    );
+    let (app_url, app_hash) = world.serve("/app.zip", zip(&[("a.txt", b"a")]));
+    world.manifest(
+        "local",
+        "consumer",
+        &json!({
+            "version": "1",
+            "depends": ["dep"],
+            "architecture": {
+                "64bit": { "url": app_url, "hash": app_hash },
+                "arm64": { "url": app_url, "hash": app_hash }
+            },
+            "post_install": [
+                "$out = & depcmd.cmd",
+                "Set-EnvVar -Name 'GELATO_SCRIPT_VAR' -Value 'isolated'",
+                "$got = Get-EnvVar -Name 'GELATO_SCRIPT_VAR'",
+                "Set-Content \"$dir\\seen.txt\" \"$url|$env:GELATO_DEP_VAR|$out|$got\""
+            ]
+        }),
+    );
+    world.ok(&["install", "consumer"]);
+    let seen = std::fs::read_to_string(world.current("consumer").join("seen.txt")).unwrap();
+    assert_eq!(
+        seen.trim(),
+        format!("{app_url}|from-session|from-dep|isolated")
+    );
+    assert_eq!(
+        world.env_var("GELATO_SCRIPT_VAR").as_deref(),
+        Some("isolated")
+    );
+}
