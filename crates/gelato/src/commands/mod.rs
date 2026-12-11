@@ -4,6 +4,7 @@ mod bucket;
 mod cache;
 mod checkup;
 mod cleanup;
+mod completions;
 mod config;
 mod export;
 mod info;
@@ -33,6 +34,10 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Cat { app } => query::cat(&ctx, &app),
         Command::Checkup => checkup::run(&ctx),
         Command::Cleanup { apps, all, cache } => cleanup::run(&ctx, &apps, all, cache),
+        Command::Completions { shell } => {
+            completions::run(shell);
+            Ok(())
+        }
         Command::Config { name, value } => config::run(&ctx, name.as_deref(), value),
         Command::Depends { app } => query::depends(&ctx, &app),
         Command::Download { apps, force, fetch } => install::download(&ctx, &apps, force, &fetch),
