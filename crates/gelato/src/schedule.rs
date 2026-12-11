@@ -16,8 +16,8 @@ use crate::output;
 
 /// The task's name in Task Scheduler's root folder (subfolders may need administrator rights).
 const TASK: &str = "gelato auto-update";
-/// What the task runs.
-const ARGS: &str = "update --all --scheduled --quiet";
+/// What the task runs (output goes to `auto-update.log`, no console opens).
+const ARGS: &str = "update --all --scheduled";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schedule {
@@ -53,6 +53,7 @@ pub fn apply(ctx: &Ctx, schedule: Option<Schedule>) -> Result<()> {
             launcher.clone(),
             launcher.with_extension("shim"),
             launcher.with_extension("exe.old"),
+            log_path(&ctx.layout),
         ] {
             let _ = std::fs::remove_file(file);
         }
@@ -83,8 +84,25 @@ pub fn apply(ctx: &Ctx, schedule: Option<Schedule>) -> Result<()> {
 }
 
 /// `apps\gelato\auto-update.exe`, outside `current`, which belongs to gelato's own updates.
-fn launcher(ctx: &Ctx) -> PathBuf {
+#[must_use]
+pub fn launcher(ctx: &Ctx) -> PathBuf {
     ctx.layout.app("gelato").join("auto-update.exe")
+}
+
+/// `apps\gelato\auto-update.log`: audit trail of scheduled background updates.
+#[must_use]
+pub fn log_path(layout: &crate::layout::Layout) -> PathBuf {
+    layout.app("gelato").join("auto-update.log")
+}
+
+/// Returns true if `auto-update.log` exists and its latest run recorded an error.
+#[must_use]
+pub fn last_run_had_error(layout: &crate::layout::Layout) -> bool {
+    let Ok(text) = std::fs::read_to_string(log_path(layout)) else {
+        return false;
+    };
+    let latest = text.rsplit("=== ").next().unwrap_or(&text);
+    latest.lines().any(|line| line.starts_with("error:"))
 }
 
 /// Runs `schtasks.exe` (or the stand-in tests name in `GELATO_TEST_SCHTASKS`).

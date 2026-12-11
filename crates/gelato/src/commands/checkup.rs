@@ -57,6 +57,13 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         }
     }
 
+    if crate::schedule::last_run_had_error(layout) {
+        problem(format!(
+            "the last scheduled update reported errors; see {}",
+            Layout::friendly(&crate::schedule::log_path(layout))
+        ));
+    }
+
     if problems == 0 {
         output::info("No problems found");
     } else {

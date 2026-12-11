@@ -31,6 +31,7 @@ pub fn run(
     }
     if scheduled {
         output::set_unattended();
+        output::log_to(&crate::schedule::log_path(&ctx.layout));
         update_self_and_buckets(ctx, false)?;
     } else {
         auto_update(ctx, false)?;
