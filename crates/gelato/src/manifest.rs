@@ -815,26 +815,28 @@ mod tests {
         )
     }
 
-    /// Parses every manifest in the local Scoop installation's buckets (`$env:SCOOP` or
-    /// `~\scoop`). Opt-in, because it reads machine state:
+    /// Parses every manifest in the local Scoop/gelato installation's buckets (`$env:SCOOP` or
+    /// `~\scoop`), whether bare git clones or worktrees. Opt-in, because it reads machine state:
     /// `cargo test -- --ignored all_local_manifests`.
     #[test]
     #[ignore = "reads the local Scoop installation"]
     fn all_local_manifests_parse_and_resolve() {
+        let root = scoop_root();
+        let layout = crate::layout::Layout {
+            cache: root.join("cache"),
+            root,
+        };
         let mut failures = Vec::new();
         let mut count = 0;
-        for bucket in std::fs::read_dir(scoop_root().join("buckets")).unwrap() {
-            let dir = bucket.unwrap().path().join("bucket");
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries {
-                let path = entry.unwrap().path();
-                if path.extension().is_none_or(|e| e != "json") {
-                    continue;
-                }
+        for bucket in crate::bucket::Bucket::all(&layout).unwrap() {
+            let entries = bucket
+                .scan_matching(4, &|_| true, &|_| true, &|name, bytes, _| {
+                    Some((name.to_owned(), bytes.to_vec()))
+                })
+                .unwrap();
+            for (name, bytes) in entries {
                 count += 1;
-                let result = std::fs::read_to_string(&path)
+                let result = String::from_utf8(bytes)
                     .map_err(anyhow::Error::from)
                     .and_then(|json| Manifest::from_json(&json))
                     .and_then(|m| {
@@ -852,7 +854,7 @@ mod tests {
                         Ok(())
                     });
                 if let Err(err) = result {
-                    failures.push(format!("{}: {err:#}", path.display()));
+                    failures.push(format!("{}/{name}: {err:#}", bucket.name));
                 }
             }
         }

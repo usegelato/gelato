@@ -6,13 +6,16 @@
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use gix::bstr::ByteSlice;
 
 use crate::layout::Layout;
 use crate::manifest::validate_name;
+
+/// Compact a bare shallow bucket once it has accumulated more than this many packfiles.
+const MAX_PACKS: usize = 20;
 
 /// Scoop's known buckets (`buckets.json`), in Scoop's lookup order.
 pub const KNOWN: &[(&str, &str)] = &[
@@ -77,7 +80,7 @@ impl Bucket {
         let rank = |name: &str| {
             KNOWN
                 .iter()
-                .position(|(n, _)| *n == name)
+                .position(|(n, _)| n.eq_ignore_ascii_case(name))
                 .unwrap_or(KNOWN.len())
         };
         buckets.sort_by(|a, b| (rank(&a.name), &a.name).cmp(&(rank(&b.name), &b.name)));
@@ -157,6 +160,13 @@ impl Bucket {
         if changed || !self.path.join("scripts").exists() {
             export_scripts(&repo)?;
         }
+        let compact = repo.is_bare() && repo.is_shallow().unwrap_or(false);
+        let url = compact.then(|| repo_url(&repo)).flatten();
+        // Drop `repo` before compacting so Windows releases any mmap/pack handles.
+        drop(repo);
+        if let Some(url) = url {
+            let _ = compact_if_needed(&self.path, &self.name, &url, MAX_PACKS);
+        }
         Ok(changed)
     }
 
@@ -225,46 +235,98 @@ impl Bucket {
         }
     }
 
-    /// Reads all manifests.
-    pub fn manifests(&self) -> Result<Vec<Entry>> {
-        let mut entries = Vec::new();
-        match gix::open(&self.path) {
-            Ok(repo) => {
+    /// Scans manifests, pre-filtering raw blob bytes before calling `parse`. Uses up to
+    /// `max_workers` threads (reusing the already-open repository on the calling thread).
+    /// Entries are returned in deterministic tree/directory order.
+    pub fn scan_matching<T: Send>(
+        &self,
+        max_workers: usize,
+        name_matches: &(impl Fn(&str) -> bool + Sync),
+        bytes_matches: &(impl Fn(&[u8]) -> bool + Sync),
+        parse: &(impl Fn(&str, &[u8], bool) -> Option<T> + Sync),
+    ) -> Result<Vec<T>> {
+        if let Ok(repo) = gix::open(&self.path) {
+            let items: Vec<(String, gix::ObjectId)> = {
                 let tree = manifest_tree(&repo)?;
-                for entry in tree.iter() {
-                    let entry = entry?;
-                    let file = entry.filename().to_str_lossy();
-                    let Some(name) = file.strip_suffix(".json") else {
+                tree.iter()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.mode().is_blob())
+                    .filter_map(|e| {
+                        let file = e.filename().to_str_lossy();
+                        let name = file.strip_suffix(".json")?;
+                        Some((name.to_owned(), e.oid().to_owned()))
+                    })
+                    .collect()
+            };
+            if items.is_empty() {
+                return Ok(Vec::new());
+            }
+            let workers = max_workers.max(1).min(items.len());
+            let next = AtomicUsize::new(0);
+            let work = |local: &gix::Repository| -> Vec<(usize, T)> {
+                let mut out = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((name, oid)) = items.get(i) else {
+                        break;
+                    };
+                    let name_hit = name_matches(name);
+                    let Ok(blob) = local.find_object(*oid) else {
                         continue;
                     };
-                    if !entry.mode().is_blob() {
-                        continue;
-                    }
-                    let blob = repo.find_object(entry.oid())?;
-                    entries.push(Entry {
-                        name: name.to_owned(),
-                        json: blob_text(&blob.data)?,
-                    });
-                }
-            }
-            Err(_) => {
-                for entry in std::fs::read_dir(manifest_dir(&self.path))? {
-                    let path = entry?.path();
-                    if path.extension().is_some_and(|e| e == "json") {
-                        let name = path
-                            .file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        entries.push(Entry {
-                            name,
-                            json: std::fs::read_to_string(&path)?,
-                        });
+                    if (name_hit || bytes_matches(&blob.data))
+                        && let Some(hit) = parse(name, &blob.data, name_hit)
+                    {
+                        out.push((i, hit));
                     }
                 }
+                out
+            };
+            let mut results: Vec<(usize, T)> = if workers == 1 {
+                work(&repo)
+            } else {
+                let repo_path = &self.path;
+                std::thread::scope(|scope| {
+                    let helpers: Vec<_> = (1..workers)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                let Ok(local) = gix::open(repo_path) else {
+                                    return Vec::new();
+                                };
+                                work(&local)
+                            })
+                        })
+                        .collect();
+                    let mut all = work(&repo);
+                    for h in helpers {
+                        all.extend(h.join().expect("manifest scan panicked"));
+                    }
+                    all
+                })
+            };
+            results.sort_unstable_by_key(|(i, _)| *i);
+            Ok(results.into_iter().map(|(_, hit)| hit).collect())
+        } else {
+            let mut hits = Vec::new();
+            for entry in std::fs::read_dir(manifest_dir(&self.path))? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "json") {
+                    let name = path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let name_hit = name_matches(&name);
+                    let bytes = std::fs::read(&path)?;
+                    if (name_hit || bytes_matches(&bytes))
+                        && let Some(hit) = parse(&name, &bytes, name_hit)
+                    {
+                        hits.push(hit);
+                    }
+                }
             }
+            Ok(hits)
         }
-        Ok(entries)
     }
 
     /// Opens the bucket once for repeated manifest lookups (e.g. `status`, `update --all`).
@@ -535,4 +597,133 @@ fn normalize_url(url: &str) -> String {
 #[must_use]
 pub fn known_url(name: &str) -> Option<&'static str> {
     KNOWN.iter().find(|(n, _)| *n == name).map(|(_, url)| *url)
+}
+
+/// Counts `.pack` files in a bare repository's `objects\pack` folder.
+fn pack_count(repo_dir: &Path) -> usize {
+    std::fs::read_dir(repo_dir.join("objects").join("pack")).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "pack"))
+            .count()
+    })
+}
+
+/// Re-clones a bare shallow bucket when `gix` fetches have accumulated more than `max_packs`
+/// packfiles, collapsing dead shallow objects back to a single packfile.
+fn compact_if_needed(path: &Path, name: &str, url: &str, max_packs: usize) -> Result<bool> {
+    if pack_count(path) <= max_packs {
+        return Ok(false);
+    }
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    let staging = parent.join(format!(".{name}.repack"));
+    let backup = parent.join(format!(".{name}.old"));
+    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(&backup);
+    std::fs::create_dir_all(&staging)?;
+    let cloned = (|| -> Result<()> {
+        gix::prepare_clone_bare(url, &staging)?
+            .with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(NonZeroU32::MIN))
+            .fetch_only(gix::progress::Discard, &NEVER_INTERRUPT)?;
+        export_scripts(&gix::open(&staging)?)
+    })();
+    if let Err(err) = cloned {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(path, &backup) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&staging, path) {
+        let _ = std::fs::rename(&backup, path);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err.into());
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn compacts_bare_shallow_bucket_when_packs_exceed_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("remote");
+        std::fs::create_dir_all(remote.join("bucket")).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&remote)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "--quiet", "--initial-branch=master"]);
+        std::fs::write(remote.join(r"bucket\a.json"), r#"{"version":"1"}"#).unwrap();
+        std::fs::write(
+            remote.join(r"bucket\b.json"),
+            r#"{"version":"1","bin":"beta.exe"}"#,
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "--quiet", "-m", "v1"]);
+
+        let layout = Layout {
+            root: tmp.path().join("scoop"),
+            cache: tmp.path().join("cache"),
+        };
+        std::fs::create_dir_all(layout.buckets()).unwrap();
+        let url = remote.display().to_string();
+        let bucket = Bucket::add(&layout, "demo", &url).unwrap();
+        assert_eq!(pack_count(&bucket.path), 1);
+
+        // Two more fetches accumulate extra packfiles.
+        for v in ["2", "3"] {
+            std::fs::write(
+                remote.join(r"bucket\a.json"),
+                format!(r#"{{"version":"{v}"}}"#),
+            )
+            .unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "--quiet", "-m", v]);
+            assert!(bucket.update().unwrap());
+        }
+        assert!(pack_count(&bucket.path) >= 2);
+        assert!(!compact_if_needed(&bucket.path, "demo", &url, 100).unwrap());
+        assert!(compact_if_needed(&bucket.path, "demo", &url, 1).unwrap());
+        assert_eq!(pack_count(&bucket.path), 1);
+        assert!(
+            bucket
+                .manifest("a")
+                .unwrap()
+                .unwrap()
+                .json
+                .contains("\"3\"")
+        );
+
+        let parallel_hits: Vec<String> = bucket
+            .scan_matching(
+                2,
+                &|name| name == "a",
+                &|bytes| bytes.windows(4).any(|w| w == b"beta"),
+                &|name, _, _| Some(name.to_owned()),
+            )
+            .unwrap();
+        assert_eq!(parallel_hits, vec!["a", "b"]);
+    }
 }
