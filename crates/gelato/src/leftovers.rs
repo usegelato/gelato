@@ -43,7 +43,7 @@ const REVERSE_DNS_TLDS: &[&str] = &[
     "com", "org", "net", "io", "dev", "app", "me", "co", "de", "eu", "uk", "gg", "ai", "sh", "xyz",
 ];
 
-/// Generic hosting domains whose hostnames don't identify an app.
+/// Generic hosting and multi-product vendor domains whose bare hostnames don't identify one app.
 const GENERIC_HOSTS: &[&str] = &[
     "github.com",
     "gitlab.com",
@@ -57,12 +57,21 @@ const GENERIC_HOSTS: &[&str] = &[
     "google.com",
     "apache.org",
     "gnu.org",
+    "jetbrains.com",
+    "mozilla.org",
+    "kde.org",
+    "gnome.org",
+    "adobe.com",
+    "oracle.com",
+    "apple.com",
+    "autodesk.com",
+    "hashicorp.com",
 ];
 
 /// Scans the user's standard data locations for folders likely belonging to `app`,
 /// excluding anything that matches one of `still_installed`.
 #[must_use]
-pub fn find(app: &Installed, arch: Arch, still_installed: &[String]) -> Vec<Leftover> {
+pub fn find(app: &Installed, arch: Arch, still_installed: &[Installed]) -> Vec<Leftover> {
     let mut roots: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
         roots.push((PathBuf::from(roaming), false));
@@ -84,11 +93,11 @@ pub fn find(app: &Installed, arch: Arch, still_installed: &[String]) -> Vec<Left
 pub fn find_in_roots(
     app: &Installed,
     arch: Arch,
-    still_installed: &[String],
+    still_installed: &[Installed],
     roots: &[(PathBuf, bool)],
 ) -> Vec<Leftover> {
     let target = Signatures::for_app(app, arch);
-    let protected_installed = Signatures::for_names(still_installed);
+    let protected_installed = Signatures::for_apps(still_installed);
     let mut found = Vec::new();
     let mut seen = HashSet::new();
 
@@ -139,13 +148,30 @@ impl Signatures {
             exact: HashSet::new(),
             normalized: HashSet::new(),
         };
-        sig.add(&app.name);
+        sig.add_app(app, arch);
+        sig
+    }
+
+    fn for_apps(apps: &[Installed]) -> Self {
+        let mut sig = Self {
+            exact: HashSet::new(),
+            normalized: HashSet::new(),
+        };
+        for app in apps {
+            let arch = app.info.arch().unwrap_or_else(Arch::system);
+            sig.add_app(app, arch);
+        }
+        sig
+    }
+
+    fn add_app(&mut self, app: &Installed, arch: Arch) {
+        self.add(&app.name);
         let fields = app.manifest.fields(arch);
         if let Ok(bins) = fields.bins() {
             for bin in bins {
-                sig.add(&bin.name);
+                self.add(&bin.name);
                 if let Some(stem) = Path::new(&bin.target).file_stem() {
-                    sig.add(&stem.to_string_lossy());
+                    self.add(&stem.to_string_lossy());
                 }
             }
         }
@@ -157,26 +183,14 @@ impl Signatures {
                     .rsplit(['/', '\\'])
                     .next()
                     .unwrap_or(&shortcut.name);
-                sig.add(name);
+                self.add(name);
             }
         }
         if let Some(homepage) = app.manifest.homepage.as_deref()
             && let Some(reversed) = reversed_homepage_host(homepage)
         {
-            sig.exact.insert(reversed);
+            self.exact.insert(reversed);
         }
-        sig
-    }
-
-    fn for_names(names: &[String]) -> Self {
-        let mut sig = Self {
-            exact: HashSet::new(),
-            normalized: HashSet::new(),
-        };
-        for name in names {
-            sig.add(name);
-        }
-        sig
     }
 
     fn add(&mut self, raw: &str) {
@@ -344,7 +358,8 @@ mod tests {
             (local.clone(), false),
             (home.clone(), true),
         ];
-        let found = find_in_roots(&app, Arch::X64, &["rclone".to_owned()], &roots);
+        let rclone = installed("rclone", r#"{"version": "1.0"}"#);
+        let found = find_in_roots(&app, Arch::X64, &[rclone], &roots);
         let paths: Vec<PathBuf> = found.iter().map(|l| l.path.clone()).collect();
 
         assert!(paths.contains(&roaming.join("com.rclone.ui")), "{paths:?}");
@@ -381,23 +396,28 @@ mod tests {
         std::fs::create_dir_all(roaming.join("other-tool")).unwrap();
         std::fs::create_dir_all(roaming.join("com.github")).unwrap();
 
+        let other = installed(
+            "other-tool",
+            r#"{"version": "1.0", "homepage": "https://astral.sh/uv"}"#,
+        );
+        std::fs::create_dir_all(roaming.join("sh.astral")).unwrap();
         let app = installed(
             "demo",
             r#"{
                 "version": "1.0",
-                "homepage": "https://github.com/org/demo",
+                "homepage": "https://astral.sh/ruff",
                 "bin": ["other-tool.exe"]
             }"#,
         );
-        let found = find_in_roots(
-            &app,
-            Arch::X64,
-            &["other-tool".to_owned()],
-            &[(roaming.clone(), false)],
-        );
+        let found = find_in_roots(&app, Arch::X64, &[other], &[(roaming.clone(), false)]);
         let paths: Vec<PathBuf> = found.iter().map(|l| l.path.clone()).collect();
         assert!(!paths.contains(&roaming.join("other-tool")));
         assert!(!paths.contains(&roaming.join("com.github")));
+        assert!(
+            !paths.contains(&roaming.join("sh.astral")),
+            "must not delete shared vendor dir of still-installed sibling"
+        );
+        assert_eq!(reversed_homepage_host("https://jetbrains.com/idea"), None);
         assert_eq!(
             reversed_homepage_host("https://rcloneui.com/docs"),
             Some("com.rcloneui".into())

@@ -67,6 +67,11 @@ impl Config {
             "false" => Value::Bool(false),
             _ => Value::String(value.to_owned()),
         };
+        self.set_value(key, value);
+    }
+
+    /// Sets a key to a raw JSON value (preserving arrays, booleans, numbers during `import`).
+    pub fn set_value(&mut self, key: &str, value: Value) {
         self.remove(key);
         self.values.insert(key.to_ascii_lowercase(), value);
     }

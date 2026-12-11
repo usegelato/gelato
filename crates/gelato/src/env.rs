@@ -1,13 +1,61 @@
 //! User environment variables (`HKCU\Environment`), as Scoop's `Get-EnvVar`/`Set-EnvVar`/
 //! `Add-Path`/`Remove-Path` handle them.
 
+use std::collections::BTreeMap;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use anyhow::{Context, Result};
 use windows_registry::{CURRENT_USER, Key, Type};
 
-/// Whether [`set`] changed a variable since the last [`announce_changes`].
+use crate::layout::Layout;
+
+/// Whether [`set`] or a manifest script changed a variable since the last [`announce_changes`].
 static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// User environment changes made during this gelato process, forwarded to child scripts and
+/// installers so a later app sees dependencies' `PATH` and `env_set` immediately.
+#[derive(Default)]
+struct Session {
+    path_added: Vec<String>,
+    vars: BTreeMap<String, Option<String>>,
+}
+
+static SESSION: LazyLock<Mutex<Session>> = LazyLock::new(Mutex::default);
+
+/// Records that an external script modified `HKCU\Environment`, so [`announce_changes`] broadcasts.
+pub fn mark_changed() {
+    CHANGED.store(true, Ordering::Relaxed);
+}
+
+/// Applies environment changes made earlier in this run (plus `shims`) to a child `command`.
+pub fn apply_to(command: &mut Command, layout: &Layout) {
+    let session = SESSION.lock().expect("env session poisoned");
+    let mut prepend: Vec<String> = session.path_added.clone();
+    let shims = layout.shims().display().to_string();
+    if !prepend.iter().any(|p| p.eq_ignore_ascii_case(&shims)) {
+        prepend.push(shims);
+    }
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let (_, rest) = split_path(&current_path, &prepend);
+    let merged = prepend
+        .into_iter()
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join(";");
+    command.env("PATH", merged);
+    for (name, value) in &session.vars {
+        match value {
+            Some(v) => {
+                command.env(name, v);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+}
 
 /// `HKCU\Environment`, or the key named by `GELATO_TEST_ENV_KEY` so tests can install apps
 /// without touching the real user environment.
@@ -39,7 +87,8 @@ pub fn get(name: &str) -> Result<Option<String>> {
 pub fn set(name: &str, value: Option<&str>) -> Result<()> {
     let _lock = lock()?;
     let key = key()?;
-    match value.filter(|v| !v.is_empty()) {
+    let cleaned = value.filter(|v| !v.is_empty());
+    match cleaned {
         None => {
             if key.get_string(name).is_ok() {
                 key.remove_value(name)?;
@@ -54,6 +103,12 @@ pub fn set(name: &str, value: Option<&str>) -> Result<()> {
                 key.set_string(name, value)?;
             }
         }
+    }
+    if !name.eq_ignore_ascii_case("PATH") {
+        let mut session = SESSION.lock().expect("env session poisoned");
+        session
+            .vars
+            .insert(name.to_owned(), cleaned.map(str::to_owned));
     }
     CHANGED.store(true, Ordering::Relaxed);
     Ok(())
@@ -71,6 +126,18 @@ pub fn announce_changes() {
 /// the front; without, nothing changes if all are present. Returns whether PATH changed.
 pub fn add_path(dirs: &[String], force: bool) -> Result<bool> {
     let _lock = lock()?;
+    {
+        let mut session = SESSION.lock().expect("env session poisoned");
+        for dir in dirs {
+            if !session
+                .path_added
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(dir))
+            {
+                session.path_added.push(dir.clone());
+            }
+        }
+    }
     let current = get("PATH")?.unwrap_or_default();
     let (present, others) = split_path(&current, dirs);
     if !force && present.len() == dirs.len() {

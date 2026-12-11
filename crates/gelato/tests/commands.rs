@@ -89,12 +89,27 @@ fn search_finds_by_name_and_binary() {
     world.manifest(
         "other",
         "unrelated",
-        &json!({ "version": "2", "url": "http://x/a.zip" }),
+        &json!({
+            "version": "2",
+            "url": "http://x/a.zip",
+            "bin": ["bin/rg.exe", ["bin/tool.exe", "my-alias"]]
+        }),
     );
 
     let run = world.ok(&["search", "dem"]);
     assert!(run.stdout.contains("demo"), "{run}");
     assert!(!run.stdout.contains("unrelated"), "{run}");
+    // Binary-only matches (both plain and anchored) find the app and report the binary.
+    let by_bin = world.ok(&["search", "^rg$"]);
+    assert!(
+        by_bin.stdout.contains("unrelated") && by_bin.stdout.contains("rg"),
+        "{by_bin}"
+    );
+    let by_alias = world.ok(&["search", "my-alias"]);
+    assert!(
+        by_alias.stdout.contains("unrelated") && by_alias.stdout.contains("my-alias"),
+        "{by_alias}"
+    );
     let all = world.ok(&["search"]);
     assert!(
         all.stdout.contains("demo") && all.stdout.contains("unrelated"),
@@ -446,6 +461,21 @@ fn auto_update_schedules_updates_of_all_apps() {
     assert!(status.success());
     assert_eq!(run_cmd(&world.shims().join("demo.cmd")), "demo 2.0 x");
     assert_eq!(world.server.hits("/release.json"), hits + 1);
+    let audit_log = world.apps().join(r"gelato\auto-update.log");
+    let logged = std::fs::read_to_string(&audit_log).unwrap();
+    assert!(
+        logged.contains("=== ") && logged.contains("demo"),
+        "{logged}"
+    );
+
+    // A scheduled run that records an error is surfaced by `checkup`.
+    std::fs::write(
+        &audit_log,
+        "=== 2026-12-11 12:00:00 ===\nerror: simulated failure\n",
+    )
+    .unwrap();
+    let checkup = world.ok(&["checkup"]);
+    assert!(checkup.stderr.contains("auto-update.log"), "{checkup}");
 
     let run = gelato(&["config", "auto_update", "weekly"]);
     assert!(run.success, "{run}");
@@ -711,8 +741,20 @@ fn setup_installs_gelato_and_shims_it() {
     let bin = world.dir.path().join("unpacked");
     std::fs::create_dir_all(&bin).unwrap();
     let exe = bin.join("gelato.exe");
+    let shim = common::ensure_shim_launcher();
     std::fs::copy(env!("CARGO_BIN_EXE_gelato"), &exe).unwrap();
-    std::fs::copy(common::ensure_shim_launcher(), bin.join("gelato-shim.exe")).unwrap();
+    // Missing launchers fail with a clear error.
+    let missing = common::Run::from(world.command(&exe, &["setup"]).output().unwrap());
+    assert!(
+        !missing.success && missing.stderr.contains("gelato-shim.exe"),
+        "{missing}"
+    );
+    std::fs::copy(shim, bin.join("gelato-shim.exe")).unwrap();
+    std::fs::copy(
+        shim.with_file_name("gelato-shim-gui.exe"),
+        bin.join("gelato-shim-gui.exe"),
+    )
+    .unwrap();
     for _ in 0..2 {
         // Running it again repairs and changes nothing.
         let run = common::Run::from(world.command(&exe, &["setup"]).output().unwrap());
@@ -808,16 +850,22 @@ fn setup_run_from_the_installed_copy_only_repairs() {
     world.manifest("local", "demo", &demo_app(&world, "1.0"));
     let bin = world.dir.path().join("unpacked");
     std::fs::create_dir_all(&bin).unwrap();
+    let shim = common::ensure_shim_launcher();
     std::fs::copy(env!("CARGO_BIN_EXE_gelato"), bin.join("gelato.exe")).unwrap();
-    std::fs::copy(common::ensure_shim_launcher(), bin.join("gelato-shim.exe")).unwrap();
+    std::fs::copy(shim, bin.join("gelato-shim.exe")).unwrap();
+    std::fs::copy(
+        shim.with_file_name("gelato-shim-gui.exe"),
+        bin.join("gelato-shim-gui.exe"),
+    )
+    .unwrap();
     let setup = |exe: &std::path::Path| {
         let run = common::Run::from(world.command(exe, &["setup"]).output().unwrap());
         assert!(run.success, "{run}");
     };
     setup(&bin.join("gelato.exe"));
-    // Lost PATH entry; the installed gelato puts it back without copying itself over itself.
+    // Lost PATH entry; running `gelato setup` even through the running shim succeeds.
     world.set_env_var("PATH", "");
-    setup(&world.current("gelato").join("gelato.exe"));
+    setup(&world.shims().join("gelato.exe"));
     assert_eq!(world.path_entries(), [world.shims().display().to_string()]);
 }
 
@@ -872,4 +920,46 @@ fn scoopfiles_carry_architecture_and_settings_but_not_credentials() {
         "none",
         "local settings not in the file stay"
     );
+}
+
+#[test]
+fn export_and_import_preserve_dependencies_and_reload_trusted_buckets() {
+    let old = World::new();
+    old.set_config("trusted_buckets", json!(["local"]));
+    let (dep_url, dep_hash) = old.serve("/dep.zip", zip(&[("dep.txt", b"d")]));
+    let (top_url, top_hash) = old.serve("/top.zip", zip(&[("top.txt", b"t")]));
+    let dep = json!({ "version": "1", "url": dep_url, "hash": dep_hash });
+    let top = json!({
+        "version": "1",
+        "url": top_url,
+        "hash": top_hash,
+        "depends": ["dep"],
+        "post_install": "Set-Content \"$dir\\ran.txt\" ok"
+    });
+    old.manifest("local", "dep", &dep);
+    old.manifest("local", "top", &top);
+    old.ok(&["install", "top"]);
+
+    let exported = old.ok(&["export", "--config"]).stdout;
+    let file = old.dir.path().join("scoopfile.json");
+    std::fs::write(&file, &exported).unwrap();
+
+    let new = World::new();
+    new.manifest("local", "dep", &dep);
+    new.manifest("local", "top", &top);
+    // `local` isn't trusted in `new` yet; `import` must reload the imported `trusted_buckets`.
+    new.ok(&["import", &file.display().to_string()]);
+    assert!(new.current("top").join("ran.txt").is_file());
+    // `dep` stayed marked as a dependency, so uninstalling `top` removes it too.
+    new.ok(&["uninstall", "top"]);
+    assert!(!new.apps().join("dep").exists());
+}
+
+#[test]
+fn completions_generates_shell_scripts() {
+    let world = World::new();
+    let ps = world.ok(&["completions", "powershell"]);
+    assert!(ps.stdout.contains("Register-ArgumentCompleter"), "{ps}");
+    let bash = world.ok(&["completions", "bash"]);
+    assert!(bash.stdout.contains("_gelato"), "{bash}");
 }

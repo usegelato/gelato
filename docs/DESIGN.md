@@ -112,14 +112,19 @@ folder leaves in one rename to `apps\.gelato-trash-*` and is deleted from there.
 - No PowerShell for gelato's own work, only for manifest scripts.
 - Buckets are cloned and fetched with `gix` (no `git.exe`), all in parallel; manifests are read
   from the fetched commit, so no worktree is needed. A bare clone gets its `scripts\` folder
-  written out, because manifests read helper files from `$bucketsdir\<bucket>\scripts`.
-- `search` reads every bucket in parallel straight from git objects (~150 ms for main).
-- Downloads run in parallel and are hashed while they stream. A dropped connection, a timeout
-  or a 5xx/408/429 answer is retried up to three times (0.5 s, 1 s, 2 s apart), resuming with
-  a `Range` request where the server allows it.
-- zip, 7z (also self-extracting `.7z.exe`), tar.* and single compressed files are extracted
-  natively. MSI uses `msiexec /a` (built into Windows), Inno Setup uses `innounp`, everything
-  else (NSIS, rar, iso, …) uses 7-Zip; these helpers are installed on demand, as Scoop does.
+  written out, because manifests read helper files from `$bucketsdir\<bucket>\scripts`. Bare
+  shallow buckets automatically compact back to one packfile once repeated fetches accumulate
+  more than 20 packs.
+- `search` scans buckets in parallel across threads straight from git objects, pre-filtering
+  raw blob bytes before parsing JSON.
+- Downloads run in parallel and are hashed while they stream, with TCP keepalive probes to
+  detect stalled connections. A dropped connection, a timeout, a 416 range mismatch or a
+  5xx/408/429 answer is retried up to three times (0.5 s, 1 s, 2 s apart), resuming with a
+  `Range` request where the server allows it.
+- zip, 7z (also self-extracting `.7z.exe`), tar.*, single compressed files and standard MSIs
+  (with embedded CAB streams) are extracted natively, filtering `extract_dir` inline. Non-standard
+  MSIs fall back to `msiexec /a`, Inno Setup uses `innounp`, and everything else (NSIS, rar,
+  iso, …) uses 7-Zip; these helpers are installed on demand, as Scoop does.
   Manifests rename downloads to `#/dl.7z` to make Scoop use 7-Zip whatever they hold (1,145
   URLs, mostly installers), so a `.7z` is extracted by its content: a zip natively, a 7z or
   self-extracting 7z natively, anything else with 7-Zip, which such a download brings along
@@ -134,9 +139,9 @@ update keeps the architecture an app was installed with.
 ## Shims
 
 Scoop's formats, so Scoop and gelato can share a root: `<name>.exe` + `<name>.shim` for
-programs (a copy of `gelato-shim.exe`, switched to the GUI subsystem for GUI programs so no
-console window flashes), `.cmd` and an extensionless sh script for batch, PowerShell, jar and
-Python targets.
+programs (a copy of the pre-built `gelato-shim.exe`, or `gelato-shim-gui.exe` for GUI programs
+so no console window flashes and build attestations / code signatures stay intact), `.cmd` and
+an extensionless sh script for batch, PowerShell, jar and Python targets.
 
 The launcher puts the program in a job object that ends it when the launcher ends, as Scoop's
 shim does: killing a shim (an editor stopping a language server, a CI timeout) doesn't leave
@@ -168,21 +173,24 @@ turns it off).
 `gelato config auto_update daily` (or `weekly`) registers a per-user Scheduled Task, created
 from an XML definition with `schtasks` (no elevation): at noon, or at the next logon when that
 was missed, it runs `update --all --scheduled`, which refreshes first whatever `auto_refresh`
-says and never asks (scripts that need approval fail for that app). The task starts
-`apps\gelato\auto-update.exe`, a copy of the shim launcher marked as a GUI program pointing at
-gelato.exe; a GUI-subsystem launcher starts its target with `CREATE_NO_WINDOW`, so no console
-window opens. It lives outside `shims`, so refreshing the shims doesn't turn it back into a
-console program. `off` deletes the task and the launcher. Gelato updates itself from the
+says, never asks (scripts that need approval fail for that app), and writes a size-capped audit
+log to `apps\gelato\auto-update.log` (surfaced by `gelato checkup` on error). The task starts
+`apps\gelato\auto-update.exe`, a copy of `gelato-shim-gui.exe` pointing at `gelato.exe`; the
+GUI launcher starts its target with `CREATE_NO_WINDOW`, so no console window opens. It lives
+outside `shims`, and is refreshed alongside shims on self-update. `off` deletes the task,
+launcher and log. Gelato updates itself from the
 [usegelato/gelato](https://github.com/usegelato/gelato) GitHub releases, verifying the asset's
 SHA-256 digest from the release API (no release yet is not an error). The running exe is
 renamed aside (Windows allows that) and replaced; the leftover is removed on the next run.
-`gelato.exe` and `gelato-shim.exe` are replaced together or not at all: both are copied next to
-their targets first, and a failed rename puts the old files back. Program shims are copies of
-the launcher, so they are rewritten with the new one (a running shim is renamed aside first).
+`gelato.exe`, `gelato-shim.exe` and `gelato-shim-gui.exe` are replaced together or not at all:
+all three are copied next to their targets first, and a failed rename puts the old files back.
+Program shims are copies of the launchers, so they are rewritten with the new ones (a running
+shim is renamed aside first).
 
 A merge to `main` that raises the crate version makes CI run its checks on the commit, then
 build both targets with the `dist` profile (fat LTO, one codegen unit, `panic = "abort"`) via
-`just dist <target>` and publish `gelato-<target>.zip` (`gelato.exe` + `gelato-shim.exe`).
+`just dist <target>` and publish `gelato-<target>.zip` (`gelato.exe`, `gelato-shim.exe`,
+`gelato-shim-gui.exe`).
 The zips and both exes get a build provenance attestation (`gh attestation verify`). Gelato
 itself checks only the digest: verifying Sigstore bundles would add a large dependency, and
 the attestation's value is that anyone can check a binary independently of GitHub's release
