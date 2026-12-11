@@ -7,6 +7,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -15,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::layout::Layout;
+use crate::output;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -86,7 +88,7 @@ pub fn method(file_name: &str, innosetup: bool) -> Option<Method> {
         Method::Msi
     } else if ext(".exe") && innosetup {
         Method::Inno
-    } else if ext(".7z") {
+    } else if ext(".7z") || ext(".7z.exe") {
         Method::SevenZip
     } else if ext(".tar") {
         Method::Tar(Compression::None)
@@ -193,17 +195,51 @@ pub fn extract(
 ) -> Result<()> {
     let method =
         sniff(archive, method).with_context(|| format!("can't read {}", archive.display()))?;
-    let mut extract_dir = extract_dir.filter(|d| !d.is_empty());
+    let extract_dir = extract_dir.filter(|d| !d.is_empty());
 
-    // Zip can filter `extract_dir` on the fly and write straight into `dest`, skipping both
-    // unwanted entries and the `.gelato-extract` staging + merge dance.
-    if method == Method::Zip {
-        unzip(archive, dest, extract_dir, progress)
-            .with_context(|| format!("can't extract {}", archive.display()))?;
-        std::fs::remove_file(archive)?;
-        return Ok(());
+    // Formats that filter `extract_dir` inline write straight into `dest`, skipping unwanted
+    // entries and the `.gelato-extract` staging + merge dance.
+    match method {
+        Method::Zip => {
+            unzip(archive, dest, extract_dir, progress)
+                .with_context(|| format!("can't extract {}", archive.display()))?;
+            std::fs::remove_file(archive)?;
+            return Ok(());
+        }
+        Method::Tar(compression) => {
+            untar(decompressor(archive, compression)?, dest, extract_dir)
+                .with_context(|| format!("can't extract {}", archive.display()))?;
+            std::fs::remove_file(archive)?;
+            return Ok(());
+        }
+        Method::SevenZip => match un7z(archive, dest, extract_dir, progress) {
+            Ok(()) => {
+                std::fs::remove_file(archive)?;
+                return Ok(());
+            }
+            Err(err) if Helper::SevenZip.path(layout).is_some() => {
+                output::detail(format!(
+                    "native 7z extraction failed ({err:#}); falling back to 7-Zip"
+                ));
+                return extract_via_temp(layout, Method::External7z, archive, dest, extract_dir);
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("can't extract {}", archive.display()));
+            }
+        },
+        Method::Single(_) | Method::Msi | Method::External7z | Method::Inno => {}
     }
 
+    extract_via_temp(layout, method, archive, dest, extract_dir)
+}
+
+fn extract_via_temp(
+    layout: &Layout,
+    method: Method,
+    archive: &Path,
+    dest: &Path,
+    mut extract_dir: Option<&str>,
+) -> Result<()> {
     let parent = archive
         .parent()
         .context("archive has no parent directory")?;
@@ -214,11 +250,6 @@ pub fn extract(
     std::fs::create_dir_all(&temp)?;
 
     let root = match method {
-        Method::Zip => unreachable!("handled above"),
-        Method::SevenZip => un7z(archive, &temp, progress).map(|()| temp.clone()),
-        Method::Tar(compression) => {
-            untar(decompressor(archive, compression)?, &temp).map(|()| temp.clone())
-        }
         Method::Single(compression) => {
             let name = archive.file_stem().context("no file name")?;
             let mut out = File::create(temp.join(name))?;
@@ -229,6 +260,7 @@ pub fn extract(
         Method::External7z => seven_zip(layout, archive, &temp).map(|()| temp.clone()),
         // innounp applies `extract_dir` itself.
         Method::Inno => innounp(layout, archive, &temp, extract_dir.take()).map(|()| temp.clone()),
+        Method::Zip | Method::SevenZip | Method::Tar(_) => unreachable!("handled inline"),
     }
     .with_context(|| format!("can't extract {}", archive.display()))?;
 
@@ -246,6 +278,37 @@ pub fn extract(
 }
 
 const IO_BUF_SIZE: usize = 64 * 1024;
+
+/// A validated, case-insensitive `extract_dir` prefix used to filter archive entries inline.
+struct ExtractPrefix(Vec<String>);
+
+impl ExtractPrefix {
+    fn new(base: &Path, dir: &str) -> Result<Self> {
+        safe_join(base, dir)?;
+        Ok(Self(
+            dir.split(['/', '\\'])
+                .filter(|p| !p.is_empty() && *p != ".")
+                .map(str::to_lowercase)
+                .collect(),
+        ))
+    }
+
+    fn strip(&self, raw_name: &str) -> Option<String> {
+        let parts: Vec<&str> = raw_name
+            .split(['/', '\\'])
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if parts.len() < self.0.len()
+            || !parts[..self.0.len()]
+                .iter()
+                .zip(&self.0)
+                .all(|(a, b)| a.to_lowercase() == *b)
+        {
+            return None;
+        }
+        Some(parts[self.0.len()..].join("/"))
+    }
+}
 
 /// Unzips on several threads: decompressing is CPU-bound and creating files on Windows is
 /// slow, so one thread leaves most of the machine idle. The calling thread works too and is
@@ -337,42 +400,23 @@ fn zip_entries(
     dest: &Path,
     extract_dir: Option<&str>,
 ) -> Result<Vec<ZipTarget>> {
-    let prefix: Option<Vec<String>> = match extract_dir {
-        Some(dir) => {
-            safe_join(dest, dir)?;
-            Some(
-                dir.split(['/', '\\'])
-                    .filter(|p| !p.is_empty() && *p != ".")
-                    .map(str::to_lowercase)
-                    .collect(),
-            )
-        }
-        None => None,
-    };
-
+    let prefix = extract_dir
+        .map(|d| ExtractPrefix::new(dest, d))
+        .transpose()?;
     let mut matched_prefix = prefix.is_none();
     let mut last: std::collections::HashMap<String, ZipTarget> = std::collections::HashMap::new();
     for i in 0..zip.len() {
         let raw_name = zip.name_for_index(i).context("zip entry out of range")??;
         let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
         let rel = if let Some(prefix) = &prefix {
-            let parts: Vec<&str> = raw_name
-                .split(['/', '\\'])
-                .filter(|p| !p.is_empty() && *p != ".")
-                .collect();
-            if parts.len() < prefix.len()
-                || !parts[..prefix.len()]
-                    .iter()
-                    .zip(prefix)
-                    .all(|(a, b)| a.to_lowercase() == *b)
-            {
+            let Some(stripped) = prefix.strip(&raw_name) else {
                 continue;
-            }
+            };
             matched_prefix = true;
-            if parts.len() == prefix.len() {
+            if stripped.is_empty() {
                 continue;
             }
-            parts[prefix.len()..].join("/")
+            stripped
         } else {
             raw_name.into_owned()
         };
@@ -424,24 +468,64 @@ fn copy_buffered(
     }
 }
 
-/// Extracts a 7z archive: its blocks (solid runs of files) decode in parallel when there are
-/// several, and the files are written on worker threads (see [`crate::writer`]).
-fn un7z(archive: &Path, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
-    let (reader, start) = open_7z_at(archive)?;
-    let meta = reader.archive();
-    let files = &meta.files;
-
-    // Where each entry goes; `None` for one a later entry of the same name replaces (as
-    // extracting in order would), so no two threads write one file.
+/// Resolves where each 7z entry goes under `dest`, filtering `extract_dir` inline and dropping
+/// shadowed earlier entries so no two threads write the same file.
+fn sevenz_targets(
+    files: &[sevenz_rust2::ArchiveEntry],
+    dest: &Path,
+    extract_dir: Option<&str>,
+) -> Result<Vec<Option<PathBuf>>> {
+    let prefix = extract_dir
+        .map(|d| ExtractPrefix::new(dest, d))
+        .transpose()?;
+    let mut matched_prefix = prefix.is_none();
     let mut targets: Vec<Option<PathBuf>> = Vec::with_capacity(files.len());
     let mut last = std::collections::HashMap::new();
     for (i, entry) in files.iter().enumerate() {
-        let path = safe_join(dest, entry.name())?;
-        if let Some(earlier) = last.insert(entry.name().replace('\\', "/").to_lowercase(), i) {
+        let rel = if let Some(prefix) = &prefix {
+            let Some(stripped) = prefix.strip(entry.name()) else {
+                targets.push(None);
+                continue;
+            };
+            matched_prefix = true;
+            if stripped.is_empty() {
+                targets.push(None);
+                continue;
+            }
+            stripped
+        } else {
+            entry.name().to_owned()
+        };
+        let path = safe_join(dest, &rel)?;
+        if let Some(earlier) = last.insert(rel.replace('\\', "/").to_lowercase(), i) {
             targets[earlier] = None;
         }
         targets.push((!entry.is_anti_item()).then_some(path));
     }
+    if let Some(dir) = extract_dir {
+        ensure!(matched_prefix, "'{dir}' (extract_dir) isn't in the archive");
+    }
+    Ok(targets)
+}
+
+/// Extracts a 7z archive: its blocks (solid runs of files) decode in parallel when there are
+/// several, and the files are written on worker threads (see [`crate::writer`]).
+/// Only one 7z unpacks at a time because a single `un7z` already saturates CPU cores and NTFS
+/// writers; overlapping two large 7z extractions causes severe CPU/disk contention.
+fn un7z(
+    archive: &Path,
+    dest: &Path,
+    extract_dir: Option<&str>,
+    progress: &dyn Fn(u64, u64),
+) -> Result<()> {
+    static ACTIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (reader, start) = open_7z_at(archive)?;
+    let meta = reader.archive();
+    let files = &meta.files;
+    let targets = sevenz_targets(files, dest, extract_dir)?;
     // Every folder up front, once, so the writers only create files.
     let mut dirs = std::collections::BTreeSet::new();
     for (entry, target) in files.iter().zip(&targets) {
@@ -609,24 +693,58 @@ impl<R: Seek> Seek for Offset<R> {
     }
 }
 
-fn untar(reader: Box<dyn Read>, dest: &Path) -> Result<()> {
+fn untar(reader: Box<dyn Read>, dest: &Path, extract_dir: Option<&str>) -> Result<()> {
+    let prefix = extract_dir
+        .map(|d| ExtractPrefix::new(dest, d))
+        .transpose()?;
+    let mut matched_prefix = prefix.is_none();
     let mut tar = tar::Archive::new(reader);
     tar.set_preserve_permissions(false);
     tar.set_overwrite(true);
+    let mut created_dirs = std::collections::HashSet::new();
+    let mut buf = vec![0u8; IO_BUF_SIZE];
+    std::fs::create_dir_all(dest)?;
     for entry in tar.entries()? {
         let mut entry = entry?;
+        let kind = entry.header().entry_type();
         if !matches!(
-            entry.header().entry_type(),
+            kind,
             tar::EntryType::Regular | tar::EntryType::Directory | tar::EntryType::Continuous
         ) {
             continue; // links, devices and metadata entries
         }
         let name = entry.path()?.to_string_lossy().into_owned();
-        safe_join(dest, &name)?;
-        ensure!(
-            entry.unpack_in(dest)?,
-            "'{name}' leaves the target directory"
-        );
+        let rel = if let Some(prefix) = &prefix {
+            let Some(stripped) = prefix.strip(&name) else {
+                continue;
+            };
+            matched_prefix = true;
+            if stripped.is_empty() {
+                continue;
+            }
+            stripped
+        } else {
+            name
+        };
+        let path = safe_join(dest, &rel)?;
+        if kind == tar::EntryType::Directory {
+            if created_dirs.insert(path.clone()) {
+                std::fs::create_dir_all(&path)?;
+            }
+        } else {
+            if let Some(parent) = path.parent()
+                && parent != dest
+                && created_dirs.insert(parent.to_path_buf())
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out =
+                File::create(&path).with_context(|| format!("can't create {}", path.display()))?;
+            copy_buffered(&mut entry, &mut out, &mut buf)?;
+        }
+    }
+    if let Some(dir) = extract_dir {
+        ensure!(matched_prefix, "'{dir}' (extract_dir) isn't in the archive");
     }
     Ok(())
 }
@@ -675,7 +793,7 @@ fn msiexec(archive: &Path, temp: &Path) -> Result<PathBuf> {
         .arg("/a")
         .arg(archive)
         .arg("/qn")
-        .arg(format!("TARGETDIR={}", target.display()))
+        .raw_arg(format!("TARGETDIR=\"{}\"", target.display()))
         .arg("/lwe")
         .arg(&log)
         .status()
@@ -710,7 +828,7 @@ fn seven_zip(layout: &Layout, archive: &Path, dest: &Path) -> Result<()> {
             .is_some_and(|e| e.eq_ignore_ascii_case("tar"))
     {
         let tarball = single.path();
-        untar(decompressor(&tarball, Compression::None)?, dest)?;
+        untar(decompressor(&tarball, Compression::None)?, dest, None)?;
         std::fs::remove_file(tarball)?;
     }
     Ok(())
@@ -829,10 +947,7 @@ mod tests {
         );
         assert_eq!(method("setup.exe", false), None);
         assert_eq!(method("setup.exe", true), Some(Method::Inno));
-        assert_eq!(
-            method("PortableGit.7z.exe", false),
-            Some(Method::External7z)
-        );
+        assert_eq!(method("PortableGit.7z.exe", false), Some(Method::SevenZip));
         assert_eq!(method("dl.7z_", false), None);
         assert_eq!(
             method("tool.exe.gz", false),
@@ -1116,6 +1231,14 @@ mod tests {
         assert_eq!(
             helper("https://x/win32-archive/stable#/dl.7z", "dl.7z", false),
             seven
+        );
+        assert_eq!(
+            helper("https://x/PortableGit.7z.exe#/dl.7z", "dl.7z", false),
+            None
+        );
+        assert_eq!(
+            helper("https://x/PortableGit.7z.exe", "PortableGit.7z.exe", false),
+            None
         );
         assert_eq!(helper("https://x/a.rar?dl=1#/dl.7z", "dl.7z", false), seven);
         assert_eq!(helper("https://x/a.zip#/dl.7z", "dl.7z", false), None);
