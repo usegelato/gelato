@@ -382,15 +382,16 @@ impl Server {
     }
 }
 
-/// gelato copies `gelato-shim.exe` from its own folder for `.exe` shims. Cargo builds only this
-/// package's binaries for its tests, so the launcher is built here when missing, into a
-/// separate target directory (no waiting on the outer cargo's lock).
+/// gelato copies `gelato-shim.exe` and `gelato-shim-gui.exe` from its own folder for `.exe`
+/// shims. Cargo builds only this package's binaries for its tests, so the launchers are built
+/// here when missing, into a separate target directory (no waiting on the outer cargo's lock).
 pub fn ensure_shim_launcher() -> &'static Path {
     static SHIM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     SHIM.get_or_init(|| {
         let gelato = Path::new(env!("CARGO_BIN_EXE_gelato"));
         let shim = gelato.with_file_name("gelato-shim.exe");
-        if shim.is_file() {
+        let gui = gelato.with_file_name("gelato-shim-gui.exe");
+        if shim.is_file() && gui.is_file() {
             return shim;
         }
         let target_dir = gelato.parent().unwrap().parent().unwrap().join("test-shim");
@@ -409,11 +410,14 @@ pub fn ensure_shim_launcher() -> &'static Path {
             .status()
             .unwrap();
         assert!(status.success(), "can't build gelato-shim");
-        // Copy under a unique name and rename: test binaries may race to put it in place.
-        let staged = shim.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::copy(target_dir.join(r"debug\gelato-shim.exe"), &staged).unwrap();
-        if std::fs::rename(&staged, &shim).is_err() {
-            let _ = std::fs::remove_file(&staged);
+        // Copy under a unique name and rename: test binaries may race to put them in place.
+        for name in ["gelato-shim.exe", "gelato-shim-gui.exe"] {
+            let dest = gelato.with_file_name(name);
+            let staged = dest.with_extension(format!("{}.tmp", std::process::id()));
+            std::fs::copy(target_dir.join("debug").join(name), &staged).unwrap();
+            if std::fs::rename(&staged, &dest).is_err() {
+                let _ = std::fs::remove_file(&staged);
+            }
         }
         shim
     })

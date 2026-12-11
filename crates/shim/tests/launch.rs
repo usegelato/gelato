@@ -120,3 +120,28 @@ fn explains_what_is_wrong() {
         assert!(stderr.contains(message), "{name}: {stderr}");
     }
 }
+
+#[test]
+fn gui_launcher_has_gui_subsystem_and_runs_targets() {
+    let gui_bin = Path::new(env!("CARGO_BIN_EXE_gelato-shim-gui"));
+    let bytes = std::fs::read(gui_bin).unwrap();
+    let lfanew = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[lfanew..lfanew + 4], b"PE\0\0");
+    assert_eq!(&bytes[lfanew + 0x5c..lfanew + 0x5e], &[2, 0]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("gui-say.exe");
+    std::fs::copy(gui_bin, &exe).unwrap();
+    // Missing `.shim` returns cleanly through ExitCode::FAILURE.
+    let missing = Command::new(&exe).output().unwrap();
+    assert!(!missing.status.success());
+
+    std::fs::write(
+        dir.path().join("gui-say.shim"),
+        format!("path = \"{CMD}\"\r\nargs = /c echo quiet\r\n"),
+    )
+    .unwrap();
+    let output = Command::new(&exe).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output), "quiet");
+}

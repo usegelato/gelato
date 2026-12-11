@@ -523,3 +523,36 @@ fn shortcuts_carry_arguments_and_icons() {
         "the emptied subfolder goes too"
     );
 }
+
+#[test]
+fn cross_extension_shims_replace_stale_files() {
+    let world = World::new();
+    let exe = std::fs::read(r"C:\Windows\System32\HOSTNAME.EXE").unwrap();
+    app(
+        &world,
+        "a",
+        &[("tool.exe", &exe)],
+        &json!({ "bin": "tool.exe" }),
+    );
+    app(
+        &world,
+        "b",
+        &[("tool.cmd", b"@echo from-cmd\r\n")],
+        &json!({ "bin": "tool.cmd" }),
+    );
+    world.ok(&["install", "a"]);
+    assert!(world.shims().join("tool.exe").is_file());
+    assert!(world.shims().join("tool.shim").is_file());
+
+    // Installing a `.cmd` shim with the same command name removes the stale `.exe`/`.shim`.
+    world.ok(&["install", "b"]);
+    assert!(!world.shims().join("tool.exe").exists());
+    assert!(!world.shims().join("tool.shim").exists());
+    assert_eq!(run_cmd(&world.shims().join("tool.cmd")), "from-cmd");
+
+    // Resetting `a` removes the stale `.cmd` and extensionless sh script.
+    world.ok(&["reset", "a"]);
+    assert!(world.shims().join("tool.exe").is_file());
+    assert!(!world.shims().join("tool.cmd").exists());
+    assert!(!world.shims().join("tool").exists());
+}

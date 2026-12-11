@@ -18,7 +18,7 @@ use crate::version;
 
 /// The release API to update from; the `self_update_url` config overrides it (forks, mirrors).
 const LATEST_RELEASE: &str = "https://api.github.com/repos/usegelato/gelato/releases/latest";
-const FILES: [&str; 2] = ["gelato.exe", "gelato-shim.exe"];
+const FILES: [&str; 3] = ["gelato.exe", "gelato-shim.exe", "gelato-shim-gui.exe"];
 
 #[derive(Deserialize)]
 struct Release {
@@ -104,12 +104,19 @@ pub fn update(ctx: &Ctx) -> Result<()> {
     let pairs = FILES.map(|file| (unpacked.join(file), install_dir.join(file)));
     replace_all(&pairs)?;
     output::change(&Change::Updated, "gelato", format!("{running} -> {latest}"));
-    // Shims are copies of the launcher: give them the new one too.
-    match crate::link::refresh_shims(&ctx.layout, &install_dir.join("gelato-shim.exe")) {
+    // Shims are copies of the launchers: give them the new ones too.
+    match crate::link::refresh_shims(&ctx.layout, &install_dir) {
         Ok(count) => output::detail(format!("refreshed {}", output::count(count, "shim"))),
         Err(err) => output::warn(format!(
             "couldn't refresh the shims; `gelato reset *` will: {err:#}"
         )),
+    }
+    let auto_update = crate::schedule::launcher(ctx);
+    if let Err(err) = crate::link::refresh_hidden_launcher(&auto_update, &install_dir) {
+        output::warn(format!(
+            "couldn't refresh {}: {err:#}",
+            auto_update.display()
+        ));
     }
     Ok(())
 }

@@ -21,8 +21,14 @@ fn asset_name() -> String {
 fn installed_copy(world: &World) -> PathBuf {
     let dir = world.dir.path().join("gelato-bin");
     std::fs::create_dir_all(&dir).unwrap();
+    let shim = common::ensure_shim_launcher();
     std::fs::copy(env!("CARGO_BIN_EXE_gelato"), dir.join("gelato.exe")).unwrap();
-    std::fs::copy(common::ensure_shim_launcher(), dir.join("gelato-shim.exe")).unwrap();
+    std::fs::copy(shim, dir.join("gelato-shim.exe")).unwrap();
+    std::fs::copy(
+        shim.with_file_name("gelato-shim-gui.exe"),
+        dir.join("gelato-shim-gui.exe"),
+    )
+    .unwrap();
     dir
 }
 
@@ -46,7 +52,11 @@ fn gelato_replaces_itself_with_a_newer_release() {
     publish(
         &world,
         "v99.0.0",
-        zip(&[("gelato.exe", b"new exe"), ("gelato-shim.exe", b"new shim")]),
+        zip(&[
+            ("gelato.exe", b"new exe"),
+            ("gelato-shim.exe", b"new shim"),
+            ("gelato-shim-gui.exe", b"new gui shim"),
+        ]),
         None,
     );
 
@@ -57,6 +67,10 @@ fn gelato_replaces_itself_with_a_newer_release() {
     assert_eq!(
         std::fs::read(dir.join("gelato-shim.exe")).unwrap(),
         b"new shim"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("gelato-shim-gui.exe")).unwrap(),
+        b"new gui shim"
     );
     assert!(
         dir.join("gelato.exe.old").is_file(),
@@ -85,10 +99,17 @@ fn shims_get_the_new_launcher() {
         .unwrap();
     }
     std::fs::write(shims.join("other.exe"), b"not a shim").unwrap();
+    let auto_update = world.apps().join(r"gelato\auto-update.exe");
+    std::fs::create_dir_all(auto_update.parent().unwrap()).unwrap();
+    std::fs::write(&auto_update, b"old auto launcher").unwrap();
     publish(
         &world,
         "v99.0.0",
-        zip(&[("gelato.exe", b"new exe"), ("gelato-shim.exe", b"new shim")]),
+        zip(&[
+            ("gelato.exe", b"new exe"),
+            ("gelato-shim.exe", b"new shim"),
+            ("gelato-shim-gui.exe", b"new gui shim"),
+        ]),
         None,
     );
 
@@ -112,6 +133,11 @@ fn shims_get_the_new_launcher() {
         b"new shim"
     );
     assert_eq!(
+        std::fs::read(&auto_update).unwrap(),
+        b"new gui shim",
+        "auto-update launcher refreshed"
+    );
+    assert_eq!(
         std::fs::read(shims.join("other.exe")).unwrap(),
         b"not a shim"
     );
@@ -132,7 +158,11 @@ fn gelato_and_its_shim_launcher_are_replaced_together() {
     publish(
         &world,
         "v99.0.0",
-        zip(&[("gelato.exe", b"new exe"), ("gelato-shim.exe", b"new shim")]),
+        zip(&[
+            ("gelato.exe", b"new exe"),
+            ("gelato-shim.exe", b"new shim"),
+            ("gelato-shim-gui.exe", b"new gui shim"),
+        ]),
         None,
     );
 
@@ -150,7 +180,10 @@ fn gelato_and_its_shim_launcher_are_replaced_together() {
         "gelato.exe was replaced alone"
     );
     assert!(std::fs::read(dir.join("gelato-shim.exe")).unwrap() != b"new shim");
-    assert_eq!(World::names(&dir), ["gelato-shim.exe", "gelato.exe"]);
+    assert_eq!(
+        World::names(&dir),
+        ["gelato-shim-gui.exe", "gelato-shim.exe", "gelato.exe"]
+    );
 }
 
 #[test]
@@ -166,7 +199,11 @@ fn a_bad_release_changes_nothing() {
         run.stderr
     };
 
-    let archive = zip(&[("gelato.exe", b"new exe"), ("gelato-shim.exe", b"new shim")]);
+    let archive = zip(&[
+        ("gelato.exe", b"new exe"),
+        ("gelato-shim.exe", b"new shim"),
+        ("gelato-shim-gui.exe", b"new gui shim"),
+    ]);
     let zeros = Some(format!("sha256:{}", "0".repeat(64)));
     publish(&world, "v99.0.0", archive.clone(), zeros);
     assert!(update().contains("hash check failed"));
