@@ -35,10 +35,10 @@ jobs:
       matrix:
         include:
           - language: actions
-            runner: ubuntu-latest
+            runner: blacksmith-2vcpu-ubuntu-2404
           # Windows, so the `cfg(windows)` code (nearly all of gelato) is analyzed.
           - language: rust
-            runner: windows-latest
+            runner: blacksmith-4vcpu-windows-2025
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
