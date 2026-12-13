@@ -84,14 +84,15 @@ function substitute($entity, [Hashtable] $params, [Bool] $regexEscape = $false) 
 
 function Get-HelperPath {
     param([Parameter(Mandatory = $true)] [String] $Helper)
-    $candidates = switch ($Helper) {
+    # @() keeps a single candidate a list of pairs: PowerShell would unwrap it into its two strings.
+    $candidates = @(switch ($Helper) {
         '7zip' { , @('7zip', '7z.exe') }
         'Lessmsi' { , @('lessmsi', 'lessmsi.exe') }
         'Innounp' { @('innounp-unicode', 'innounp.exe'), @('innounp', 'innounp.exe') }
         'Dark' { @('dark', 'dark.exe'), @('wixtoolset', 'wix.exe') }
         'Aria2' { , @('aria2', 'aria2c.exe') }
         'Git' { , @('git', 'cmd\git.exe') }
-    }
+    })
     foreach ($c in $candidates) {
         $path = "$(currentdir $c[0])\$($c[1])"
         if (Test-Path $path) { return $path }

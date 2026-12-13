@@ -225,5 +225,15 @@ mod tests {
         run("installer", &here, &cx).unwrap();
         let text = std::fs::read_to_string(dir.join("here.txt")).unwrap();
         assert_eq!(text.trim(), "text");
+
+        // Helpers with one candidate are found too: PowerShell once unwrapped 7-Zip's
+        // ('7zip', '7z.exe') into two strings, and looked for `apps\7\current\z`.
+        let seven = layout.current("7zip");
+        std::fs::create_dir_all(&seven).unwrap();
+        std::fs::write(seven.join("7z.exe"), b"").unwrap();
+        let lines = lines(&[r#"Set-Content "$dir\helper.txt" (Get-HelperPath -Helper 7zip)"#]);
+        run("installer", &lines, &cx).unwrap();
+        let found = std::fs::read_to_string(dir.join("helper.txt")).unwrap();
+        assert_eq!(found.trim(), seven.join("7z.exe").display().to_string());
     }
 }

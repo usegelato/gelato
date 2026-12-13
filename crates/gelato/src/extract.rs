@@ -615,11 +615,16 @@ const SEVEN_ZIP_SIGNATURE: [u8; 6] = [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C];
 /// SFX program stubs are well under this size.
 const MAX_SFX_STUB: u64 = 4 << 20;
 
+/// What follows an NSIS installer's stub: its first header's `0xDEADBEEF` and name.
+const NSIS_SIGNATURE: &[u8] = b"\xEF\xBE\xAD\xDENullsoftInst";
+
 type SevenZipReader = sevenz_rust2::ArchiveReader<Offset<BufReader<File>>>;
 
 /// Opens a 7z archive, or the one inside a self-extracting `.exe` (such as Git for Windows'
 /// `PortableGit-*.7z.exe`). The stub's code contains the signature too, so each candidate
-/// offset is tried until one parses as an archive.
+/// offset is tried until one parses as an archive. An NSIS installer is not one: it may store
+/// a 7z archive uncompressed (Electron apps' `$PLUGINSDIR\app-64.7z`), and manifests expect
+/// 7-Zip's view of the installer, with that archive as a file in it.
 fn open_7z(archive: &Path) -> Result<SevenZipReader> {
     open_7z_at(archive).map(|(reader, _)| reader)
 }
@@ -633,6 +638,12 @@ fn open_7z_at(archive: &Path) -> Result<(SevenZipReader, u64)> {
         let mut head = Vec::with_capacity(256 * 1024);
         head.extend_from_slice(&magic);
         file.take(MAX_SFX_STUB - 2).read_to_end(&mut head)?;
+        if head
+            .windows(NSIS_SIGNATURE.len())
+            .any(|w| w == NSIS_SIGNATURE)
+        {
+            bail!("an NSIS installer, not a self-extracting 7z archive");
+        }
         head.windows(SEVEN_ZIP_SIGNATURE.len())
             .enumerate()
             .filter(|(_, w)| *w == SEVEN_ZIP_SIGNATURE)
@@ -1218,6 +1229,31 @@ mod tests {
         }
         // An installer 7-Zip unpacks; without 7-Zip installed, extraction says it's needed.
         let err = extract_bytes("dl.7z", b"MZ an NSIS installer", None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("gelato install 7zip"),
+            "{err:#}"
+        );
+    }
+
+    /// Electron apps' NSIS installers store `$PLUGINSDIR\app-64.7z` uncompressed, so the 7z
+    /// signature shows behind the stub as in a self-extracting archive. Manifests (t3code)
+    /// expect 7-Zip's view, with `$PLUGINSDIR` in it: gelato must not unpack the inner archive.
+    #[test]
+    fn nsis_installers_holding_a_7z_go_to_7zip() {
+        let mut installer = b"MZ fake stub ".to_vec();
+        installer.extend_from_slice(&[0, 0, 0, 0]);
+        installer.extend_from_slice(NSIS_SIGNATURE);
+        installer.extend_from_slice(&[0; 64]);
+        installer.extend(seven_zip(&FILES));
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("dl.7z");
+        std::fs::write(&archive, &installer).unwrap();
+        assert!(open_7z(&archive).is_err());
+        assert_eq!(
+            sniff(&archive, Method::SevenZip).unwrap(),
+            Method::External7z
+        );
+        let err = extract_bytes("dl.7z", &installer, None).unwrap_err();
         assert!(
             format!("{err:#}").contains("gelato install 7zip"),
             "{err:#}"
