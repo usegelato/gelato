@@ -112,23 +112,76 @@ function Invoke-ExternalCommand {
         [Alias('Log')] [String] $LogPath
     )
     if ($Activity) { Write-Host "$Activity " -NoNewline }
-    $params = @{ FilePath = $FilePath; Wait = $true; PassThru = $true; NoNewWindow = !$RunAs }
-    # Start-Process joins arguments with spaces: quote the ones that contain spaces.
-    $quoted = $ArgumentList | ForEach-Object { if ($_ -match '\s' -and $_ -notmatch '"') { "`"$_`"" } else { $_ } }
-    if ($quoted) { $params.ArgumentList = $quoted -join ' ' }
-    if ($RunAs) { $params.Verb = 'RunAs' }
-    if ($LogPath -and !$RunAs) { $params.RedirectStandardOutput = $LogPath; $params.RedirectStandardError = "$LogPath.err" }
-    try { $process = Start-Process @params } catch { error $_.Exception.Message; return $false }
-    if ($LogPath -and (Test-Path "$LogPath.err")) {
-        Get-Content "$LogPath.err" | Add-Content $LogPath
-        Remove-Item "$LogPath.err"
+    $resolved = $FilePath
+    if (![System.IO.Path]::IsPathRooted($FilePath)) {
+        $local = Join-Path $PWD.ProviderPath $FilePath
+        if (Test-Path -LiteralPath $local -PathType Leaf) {
+            $resolved = [System.IO.Path]::GetFullPath($local)
+        } else {
+            $cmd = Get-Command $FilePath -CommandType Application -TotalCount 1 -ErrorAction Ignore
+            if ($cmd) { $resolved = $cmd.Source }
+        }
     }
-    if ($process.ExitCode -ne 0) {
-        if ($ContinueExitCodes -and $ContinueExitCodes.ContainsKey($process.ExitCode)) {
-            warn $ContinueExitCodes[$process.ExitCode]
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($resolved)
+    $psi.WorkingDirectory = $PWD.ProviderPath
+    # Quote arguments containing spaces unless they already carry quotes (like TARGETDIR="...").
+    $quoted = $ArgumentList | ForEach-Object { if ($_ -match '\s' -and $_ -notmatch '"') { "`"$_`"" } else { $_ } }
+    if ($quoted) { $psi.Arguments = $quoted -join ' ' }
+    $capture = ($LogPath -or $Quiet) -and !$RunAs
+    if ($RunAs) {
+        $psi.UseShellExecute = $true
+        $psi.Verb = 'RunAs'
+    } else {
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        if ($capture) {
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+        }
+    }
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    $out = ''
+    $err = ''
+    try {
+        try { [void] $process.Start() } catch { error $_.Exception.Message; return $false }
+        # Reading Handle forces .NET Framework to keep the process handle open so ExitCode is
+        # never null after WaitForExit (Windows PowerShell 5.1 quirk).
+        try { [void] $process.Handle } catch {}
+        if ($capture) {
+            $outTask = $process.StandardOutput.ReadToEndAsync()
+            $errTask = $process.StandardError.ReadToEndAsync()
+        }
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+        if ($capture) {
+            if ($outTask.Wait(5000)) { $out = $outTask.Result }
+            if ($errTask.Wait(5000)) { $err = $errTask.Result }
+        }
+    } finally {
+        $process.Dispose()
+    }
+    if ($LogPath -and !$RunAs) {
+        $resolvedLog = if ([System.IO.Path]::IsPathRooted($LogPath)) {
+            $LogPath
+        } else {
+            [System.IO.Path]::GetFullPath((Join-Path $PWD.ProviderPath $LogPath))
+        }
+        $combined = if ($out -and $err) {
+            if ($out.EndsWith("`n")) { "$out$err" } else { "$out`r`n$err" }
+        } elseif ($err) {
+            $err
+        } else {
+            $out
+        }
+        [System.IO.File]::WriteAllText($resolvedLog, $combined, [System.Text.UTF8Encoding]::new($false))
+    }
+    if ($exitCode -ne 0) {
+        if ($ContinueExitCodes -and $ContinueExitCodes.ContainsKey($exitCode)) {
+            warn $ContinueExitCodes[$exitCode]
             return $true
         }
-        error "Exit code was $($process.ExitCode)!"
+        error "Exit code was $exitCode!"
         return $false
     }
     if ($Activity) { Write-Host 'done.' -ForegroundColor Green }
