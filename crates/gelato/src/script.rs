@@ -236,4 +236,59 @@ mod tests {
         let found = std::fs::read_to_string(dir.join("helper.txt")).unwrap();
         assert_eq!(found.trim(), seven.join("7z.exe").display().to_string());
     }
+
+    #[test]
+    fn invoke_external_command_captures_output_and_exit_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            root: tmp.path().into(),
+            cache: tmp.path().join("cache"),
+        };
+        let dir = layout.current("demo");
+        let plugins = dir.join("$PLUGINSDIR");
+        std::fs::create_dir_all(&plugins).unwrap();
+        // A helper script with spaces in its name and both stdout and stderr output.
+        let tool = plugins.join("my tool.cmd");
+        std::fs::write(
+            &tool,
+            "@echo out %1\r\n@echo err-msg 1>&2\r\n@exit /b %2\r\n",
+        )
+        .unwrap();
+        let cx = Context {
+            layout: &layout,
+            app: "demo",
+            version: "1.0",
+            dir: &dir,
+            arch: Arch::X64,
+            bucket: Some("main"),
+            cmd: "install",
+            manifest_json: r#"{"version":"1.0","description":"d"}"#,
+            file_names: &["a.zip".to_owned()],
+            urls: &["https://example.com/a.zip".to_owned()],
+        };
+        let lines = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // Success: merges stdout and stderr into the log file without a separate .err temp file,
+        // and resolves a relative executable against PowerShell's current directory.
+        let ok = lines(&[
+            r#"Set-Location "$dir\`$PLUGINSDIR""#,
+            r#"$res = Invoke-ExternalCommand 'my tool.cmd' @('hello world', '0') -LogPath "$dir\`$PLUGINSDIR\tool.log""#,
+            "if (-not $res) { throw 'expected success' }",
+            "$quiet = Invoke-ExternalCommand 'my tool.cmd' @('hello world', '0') -Quiet",
+            "if (-not $quiet) { throw 'expected quiet success' }",
+            "$cec = Invoke-ExternalCommand 'my tool.cmd' @('hello world', '7') -ContinueExitCodes @{ 7 = 'acceptable' } -Quiet",
+            "if (-not $cec) { throw 'expected continue exit code to succeed' }",
+            r#"$fail = Invoke-ExternalCommand 'my tool.cmd' @('hello world', '7') -LogPath "$dir\`$PLUGINSDIR\fail.log""#,
+            "if ($fail) { throw 'expected non-zero exit to fail' }",
+            "$missing = Invoke-ExternalCommand 'definitely-missing-gelato-tool.exe'",
+            "if ($missing) { throw 'expected missing binary to fail' }",
+        ]);
+        run("pre_install", &ok, &cx).unwrap();
+
+        let log = std::fs::read_to_string(plugins.join("tool.log")).unwrap();
+        assert!(log.contains(r#"out "hello world""#), "{log}");
+        assert!(log.contains("err-msg"), "{log}");
+        assert!(!plugins.join("tool.log.err").exists());
+        assert!(!plugins.join("fail.log.err").exists());
+    }
 }
