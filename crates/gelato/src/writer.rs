@@ -33,6 +33,7 @@ pub struct Writers {
 struct Queue {
     files: VecDeque<(PathBuf, Vec<u8>)>,
     bytes: usize,
+    active: usize,
     closed: bool,
     error: Option<anyhow::Error>,
 }
@@ -89,6 +90,21 @@ impl Writers {
         }
     }
 
+    /// Waits until every queued file has been written, or a writer has failed.
+    pub fn flush(&self) -> Result<()> {
+        let mut queue = self.lock();
+        while queue.error.is_none() && (!queue.files.is_empty() || queue.active > 0) {
+            queue = self
+                .space
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        match &queue.error {
+            Some(err) => Err(anyhow!("{err:#}")),
+            None => Ok(()),
+        }
+    }
+
     /// Writes `size` bytes from `data` to `path`: queued for a worker, or here if it is big.
     pub fn write_from(&self, path: PathBuf, size: u64, data: &mut dyn Read) -> Result<()> {
         if size > INLINE {
@@ -131,6 +147,7 @@ impl Writers {
                     return;
                 }
                 if let Some(job) = queue.files.pop_front() {
+                    queue.active += 1;
                     break job;
                 }
                 if queue.closed {
@@ -146,6 +163,7 @@ impl Writers {
                 .and_then(|mut file| file.write_all(&bytes))
                 .with_context(|| format!("can't write {}", path.display()));
             let mut queue = self.lock();
+            queue.active -= 1;
             queue.bytes -= bytes.len();
             match result {
                 Ok(()) => {
@@ -196,11 +214,42 @@ mod tests {
     }
 
     #[test]
+    fn flush_waits_for_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        with_writers(|w| {
+            for i in 0..100 {
+                let data = vec![u8::try_from(i % 256).unwrap(); 16];
+                w.write_from(
+                    dir.path().join(format!("{i}.bin")),
+                    data.len() as u64,
+                    &mut data.as_slice(),
+                )?;
+            }
+            w.flush()?;
+            for i in 0..100 {
+                assert!(dir.path().join(format!("{i}.bin")).is_file());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn a_failed_write_fails_the_whole() {
         let dir = tempfile::tempdir().unwrap();
         let result = with_writers(|w| {
             w.write(dir.path().join("missing").join("a.bin"), vec![1])?;
             Ok(())
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn flush_reports_a_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = with_writers(|w| {
+            w.write(dir.path().join("missing").join("a.bin"), vec![1])?;
+            w.flush()
         });
         assert!(result.is_err());
     }

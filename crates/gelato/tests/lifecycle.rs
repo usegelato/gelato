@@ -138,6 +138,90 @@ fn update_replaces_in_place_and_keeps_persisted_data() {
     assert!(run.stderr.contains("Everything is up to date"), "{run}");
 }
 
+/// Batch installs and updates prune each successful app's outdated downloads but leave those of
+/// failed apps alone, keeping the replaced version for `rollback`.
+#[test]
+fn locked_cache_file_warns_without_failing_the_install() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let world = World::new();
+    world.manifest("local", "demo", &demo_app(&world, "1.0"));
+    let cache = world.root.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let _locked = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(cache.join("demo#0.5#abcdef0.zip"))
+        .unwrap();
+    let run = world.ok(&["install", "demo"]);
+    assert!(
+        run.stderr
+            .contains("couldn't prune cached downloads for 'demo'"),
+        "{run}"
+    );
+    assert!(run.stderr.contains("Installed 1 app"), "{run}");
+}
+
+#[test]
+fn a_batch_prunes_only_successful_apps_caches_and_keeps_rollback_files() {
+    let world = World::new();
+    let simple = |app: &str, version: &str| {
+        let archive = zip(&[("version.txt", version.as_bytes())]);
+        let (url, hash) = world.serve(&format!("/{app}-{version}.zip"), archive);
+        json!({ "version": version, "url": url, "hash": hash })
+    };
+    let cache = world.root.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    for app in ["alpha", "beta", "broken"] {
+        world.manifest("local", app, &simple(app, "1.0"));
+        std::fs::write(cache.join(format!("{app}#0.5#abcdef0.zip")), b"old").unwrap();
+    }
+    world.ok(&["install", "alpha", "beta", "broken"]);
+    let names = World::names(&cache);
+    let has = |prefix: &str| names.iter().any(|n| n.starts_with(prefix));
+    for app in ["alpha", "beta", "broken"] {
+        assert!(has(&format!("{app}#1.0#")), "{app}: {names:?}");
+        assert!(!has(&format!("{app}#0.5#")), "{app}: {names:?}");
+        std::fs::write(cache.join(format!("{app}#0.9#abcdef0.zip")), b"older").unwrap();
+    }
+    std::fs::write(cache.join("other#0.1#abcdef0.zip"), b"other").unwrap();
+
+    for app in ["alpha", "beta"] {
+        world.manifest("local", app, &simple(app, "2.0"));
+    }
+    let mut broken = simple("broken", "2.0");
+    broken["env_add_path"] = json!("..\\..\\outside");
+    world.manifest("local", "broken", &broken);
+    let run = world.fails(&["update", "*"]);
+    assert!(run.stderr.contains("~ alpha 1.0 -> 2.0"), "{run}");
+    assert!(run.stderr.contains("~ beta 1.0 -> 2.0"), "{run}");
+    assert!(run.stderr.contains("rolled back to broken 1.0"), "{run}");
+    assert!(run.stderr.contains("1 of 3 apps failed"), "{run}");
+
+    let names = World::names(&cache);
+    let has = |prefix: &str| names.iter().any(|n| n.starts_with(prefix));
+    for app in ["alpha", "beta"] {
+        assert!(has(&format!("{app}#1.0#")), "rollback file: {names:?}");
+        assert!(has(&format!("{app}#2.0#")), "new file: {names:?}");
+        assert!(!has(&format!("{app}#0.9#")), "pruned: {names:?}");
+    }
+    for prefix in ["broken#0.9#", "broken#1.0#", "broken#2.0#", "other#0.1#"] {
+        assert!(has(prefix), "{prefix} kept: {names:?}");
+    }
+
+    // The batch kept alpha's replaced download, so rollback still works after an upstream change.
+    world
+        .server
+        .put("/alpha-1.0.zip", b"replaced upstream".to_vec());
+    let run = world.ok(&["rollback", "alpha"]);
+    assert!(run.stderr.contains("~ alpha 2.0 -> 1.0"), "{run}");
+    assert_eq!(
+        std::fs::read_to_string(world.current("alpha").join("version.txt")).unwrap(),
+        "1.0"
+    );
+}
+
 #[test]
 fn rollback_goes_back_to_the_replaced_version_and_holds_it() {
     let world = World::new();

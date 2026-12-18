@@ -181,18 +181,18 @@ impl<'a> Cache<'a> {
         })
     }
 
-    /// The latest version of an installed app and where to read what changed, skipping full
-    /// manifest parsing.
+    /// The latest version of an installed app, skipping full manifest parsing. The manifest text
+    /// is kept so release notes can be read only when needed.
     pub fn latest(&mut self, app: &Installed) -> Result<Latest> {
         #[derive(Deserialize)]
         struct VersionOnly {
             version: String,
         }
         let Some(bucket_name) = app.info.bucket.as_deref() else {
-            let found = for_installed(self.ctx, app)?;
+            let Found { manifest, json, .. } = for_installed(self.ctx, app)?;
             return Ok(Latest {
-                release_notes: crate::manifest::release_notes(&found.json),
-                version: found.manifest.version,
+                version: manifest.version,
+                json,
             });
         };
         let open = self.bucket(bucket_name)?.with_context(|| {
@@ -209,7 +209,7 @@ impl<'a> Cache<'a> {
                 .with_context(|| format!("invalid manifest '{}/{}'", open.name, entry.name))?;
         Ok(Latest {
             version: parsed.version,
-            release_notes: crate::manifest::release_notes(&entry.json),
+            json: entry.json,
         })
     }
 }
@@ -217,7 +217,15 @@ impl<'a> Cache<'a> {
 /// What [`Cache::latest`] finds.
 pub struct Latest {
     pub version: String,
-    pub release_notes: Option<String>,
+    json: String,
+}
+
+impl Latest {
+    /// Where to read what changed in the latest version, parsing the manifest when called.
+    #[must_use]
+    pub fn release_notes(&self) -> Option<String> {
+        crate::manifest::release_notes(&self.json)
+    }
 }
 
 /// The latest manifest for an installed app, from where it was installed.
