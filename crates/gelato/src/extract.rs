@@ -704,6 +704,30 @@ impl<R: Seek> Seek for Offset<R> {
     }
 }
 
+/// Cap on archive path keys tracked while tar workers catch up, so memory stays bounded.
+const MAX_PENDING_TAR_FILES: usize = 4096;
+
+/// Normalizes an archive path as Windows sees it and reports whether it or an ancestor has a
+/// queued tar write that must finish first.
+fn tar_path_key(pending: &std::collections::HashSet<String>, rel: &str) -> (String, bool) {
+    let mut key = String::new();
+    let mut conflict = false;
+    for part in rel
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty() && *p != ".")
+    {
+        if !key.is_empty() {
+            key.push('/');
+        }
+        key.push_str(&part.to_lowercase());
+        conflict |= pending.contains(&key);
+    }
+    (key, conflict)
+}
+
+/// Extracts a tar through the bounded writer pool. Before a later entry touches a path (or an
+/// ancestor) that still has a queued write, the pool drains, preserving sequential
+/// last-entry-wins and directory/file conflict behavior.
 fn untar(reader: Box<dyn Read>, dest: &Path, extract_dir: Option<&str>) -> Result<()> {
     let prefix = extract_dir
         .map(|d| ExtractPrefix::new(dest, d))
@@ -713,51 +737,63 @@ fn untar(reader: Box<dyn Read>, dest: &Path, extract_dir: Option<&str>) -> Resul
     tar.set_preserve_permissions(false);
     tar.set_overwrite(true);
     let mut created_dirs = std::collections::HashSet::new();
-    let mut buf = vec![0u8; IO_BUF_SIZE];
     std::fs::create_dir_all(dest)?;
-    for entry in tar.entries()? {
-        let mut entry = entry?;
-        let kind = entry.header().entry_type();
-        if !matches!(
-            kind,
-            tar::EntryType::Regular | tar::EntryType::Directory | tar::EntryType::Continuous
-        ) {
-            continue; // links, devices and metadata entries
-        }
-        let name = entry.path()?.to_string_lossy().into_owned();
-        let rel = if let Some(prefix) = &prefix {
-            let Some(stripped) = prefix.strip(&name) else {
-                continue;
+    crate::writer::with_writers(|writers| {
+        let mut pending_files = std::collections::HashSet::new();
+        for entry in tar.entries()? {
+            writers.check()?;
+            let mut entry = entry?;
+            let kind = entry.header().entry_type();
+            if !matches!(
+                kind,
+                tar::EntryType::Regular | tar::EntryType::Directory | tar::EntryType::Continuous
+            ) {
+                continue; // links, devices and metadata entries
+            }
+            let name = entry.path()?.to_string_lossy().into_owned();
+            let rel = if let Some(prefix) = &prefix {
+                let Some(stripped) = prefix.strip(&name) else {
+                    continue;
+                };
+                matched_prefix = true;
+                if stripped.is_empty() {
+                    continue;
+                }
+                stripped
+            } else {
+                name
             };
-            matched_prefix = true;
-            if stripped.is_empty() {
-                continue;
+            let path = safe_join(dest, &rel)?;
+            let (key, conflict) = tar_path_key(&pending_files, &rel);
+            if conflict {
+                writers.flush()?;
+                pending_files.clear();
             }
-            stripped
-        } else {
-            name
-        };
-        let path = safe_join(dest, &rel)?;
-        if kind == tar::EntryType::Directory {
-            if created_dirs.insert(path.clone()) {
-                std::fs::create_dir_all(&path)?;
+            if kind == tar::EntryType::Directory {
+                if created_dirs.insert(path.clone()) {
+                    std::fs::create_dir_all(&path)?;
+                }
+            } else {
+                if let Some(parent) = path.parent()
+                    && parent != dest
+                    && created_dirs.insert(parent.to_path_buf())
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                writers.write_from(path.clone(), entry.size(), &mut entry)?;
+                pending_files.insert(key);
+                if pending_files.len() >= MAX_PENDING_TAR_FILES {
+                    writers.flush()?;
+                    pending_files.clear();
+                }
             }
-        } else {
-            if let Some(parent) = path.parent()
-                && parent != dest
-                && created_dirs.insert(parent.to_path_buf())
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut out =
-                File::create(&path).with_context(|| format!("can't create {}", path.display()))?;
-            copy_buffered(&mut entry, &mut out, &mut buf)?;
         }
-    }
-    if let Some(dir) = extract_dir {
-        ensure!(matched_prefix, "'{dir}' (extract_dir) isn't in the archive");
-    }
-    Ok(())
+        if let Some(dir) = extract_dir {
+            ensure!(matched_prefix, "'{dir}' (extract_dir) isn't in the archive");
+        }
+        writers.flush()?;
+        writers.check()
+    })
 }
 
 fn decompressor(archive: &Path, compression: Compression) -> Result<Box<dyn Read>> {
@@ -1045,13 +1081,26 @@ mod tests {
     }
 
     fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let entries: Vec<_> = files
+            .iter()
+            .map(|&(name, data)| (name, ::tar::EntryType::Regular, data))
+            .collect();
+        tar_entries(&entries)
+    }
+
+    fn tar_entries(entries: &[(&str, ::tar::EntryType, &[u8])]) -> Vec<u8> {
         let mut builder = ::tar::Builder::new(Vec::new());
-        for (name, data) in files {
+        for &(name, kind, data) in entries {
             let mut header = ::tar::Header::new_gnu();
+            header.set_entry_type(kind);
             header.set_size(data.len() as u64);
-            header.set_mode(0o644);
+            header.set_mode(if kind == ::tar::EntryType::Directory {
+                0o755
+            } else {
+                0o644
+            });
             header.set_cksum();
-            builder.append_data(&mut header, name, *data).unwrap();
+            builder.append_data(&mut header, name, data).unwrap();
         }
         builder.into_inner().unwrap()
     }
@@ -1138,6 +1187,83 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read(dest.join("readme.txt")).unwrap(), b"new");
+    }
+
+    /// Tars stream their files to the writer pool; many small files all arrive and, on Windows,
+    /// later entries win even when their names differ only in case or in the extract_dir prefix.
+    #[test]
+    fn tars_extract_with_workers_and_last_duplicate_wins() {
+        let mut builder = ::tar::Builder::new(Vec::new());
+        let mut append = |name: &str, data: &[u8]| {
+            let mut header = ::tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, data).unwrap();
+        };
+        append("app/README.txt", b"old");
+        for i in 0..300 {
+            append(&format!("app/lib/{i}.txt"), i.to_string().as_bytes());
+        }
+        append("app/readme.txt", b"new");
+        let bytes = builder.into_inner().unwrap();
+
+        let (_scratch, dest) = extract_bytes("a.tar", &bytes, Some("APP")).unwrap();
+        for i in 0..300 {
+            assert_eq!(
+                std::fs::read_to_string(dest.join(format!(r"lib\{i}.txt"))).unwrap(),
+                i.to_string()
+            );
+        }
+        assert_eq!(std::fs::read(dest.join("readme.txt")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn tar_duplicates_wait_for_queued_small_writes_before_inline_big_ones() {
+        let big = vec![b'L'; (8 << 20) + 1];
+        let bytes = tar_entries(&[
+            ("x", ::tar::EntryType::Regular, b"small"),
+            ("X", ::tar::EntryType::Regular, &big),
+        ]);
+        let (_scratch, dest) = extract_bytes("a.tar", &bytes, None).unwrap();
+        let extracted = std::fs::read(dest.join("x")).unwrap();
+        assert_eq!(extracted.len(), big.len());
+        assert!(extracted.iter().all(|&b| b == b'L'));
+    }
+
+    /// Directory and file entries sharing a path, case-insensitively, either conflict as they
+    /// would one after the other, or merge when the directory comes first.
+    #[test]
+    fn tar_directory_and_file_handling_matches_sequential_extraction() {
+        let dir = ::tar::EntryType::Directory;
+        let file = ::tar::EntryType::Regular;
+        let conflicting: [(&str, Vec<(&str, ::tar::EntryType, &[u8])>); 4] = [
+            (
+                "file then directory",
+                vec![("a", file, b"x"), ("a/", dir, b"")],
+            ),
+            (
+                "directory then file",
+                vec![("a/", dir, b""), ("a", file, b"x")],
+            ),
+            (
+                "file then child",
+                vec![("a", file, b"x"), ("a/b", file, b"y")],
+            ),
+            (
+                "case alias file then directory",
+                vec![("a", file, b"x"), ("A/", dir, b"")],
+            ),
+        ];
+        for (what, entries) in conflicting {
+            let bytes = tar_entries(&entries);
+            let result = extract_bytes("a.tar", &bytes, None);
+            assert!(result.is_err(), "{what}");
+        }
+
+        let bytes = tar_entries(&[("a/", dir, b""), ("A/", dir, b""), ("a/b.txt", file, b"y")]);
+        let (_scratch, dest) = extract_bytes("a.tar", &bytes, None).unwrap();
+        assert_eq!(std::fs::read(dest.join(r"a\b.txt")).unwrap(), b"y");
     }
 
     #[test]
