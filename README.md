@@ -63,6 +63,13 @@ Run `gelato help` or `gelato <command> --help` for the full list. Not supported 
 `--global` installs, `alias`, `create`, `virustotal` and installing a specific version
 (`app@version`).
 
+## Performance
+
+![Gelato 0.7.2 vs Scoop 0.6.0. Gelato lists installed apps in 23 ms, installs six apps in 11.7 s and updates four apps in 13.5 s.](docs/performance.png)
+
+Median times from the [December 18, 2026 benchmark run](https://github.com/usegelato/gelato/actions/runs/50298392932)
+on a GitHub-hosted Windows runner.
+
 ## Configuration
 
 Gelato reads Scoop's config file, `~\.config\scoop\config.json`. Change it with
