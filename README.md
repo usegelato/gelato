@@ -35,6 +35,13 @@ built by this repository's release workflow:
 gh attestation verify ~\scoop\apps\gelato\current\gelato.exe --repo usegelato/gelato
 ```
 
+## Performance
+
+![Gelato 0.7.2 vs Scoop 0.6.0. Gelato lists installed apps in 23 ms, installs six apps in 11.7 s and updates four apps in 13.5 s.](docs/performance.png)
+
+Median times from the [December 18, 2026 benchmark run](https://github.com/usegelato/gelato/actions/runs/50298392932)
+on a GitHub-hosted Windows runner.
+
 ## Coming from Scoop
 
 Gelato uses your existing Scoop folder, buckets and config. Apps you installed with Scoop keep
