@@ -1,9 +1,10 @@
 # Gelato 🍨
 
-Gelato is a package manager for Windows that works with [Scoop](https://scoop.sh)'s buckets
-and commands. It stands on its own: you don't need Scoop (or Git) installed to use it. If you
-already use Scoop, you can switch without reinstalling anything: `gelato install`,
-`gelato update *` and the rest do what you're used to, just faster.
+Gelato is an [extremely fast](#performance) package manager for Windows.
+
+It works with [Scoop](https://scoop.sh)'s buckets and commands without requiring Scoop or Git.
+If you already use Scoop, you can switch without reinstalling anything. Commands like
+`gelato install` and `gelato update *` work as you'd expect.
 
 It also fixes a few things that bug Scoop users:
 
