@@ -208,6 +208,47 @@ fn json_output_for_scripts() {
 }
 
 #[test]
+fn status_only_links_release_notes_for_outdated_apps() {
+    let world = installed_demo();
+    let mut current = demo_app(&world, "1.0");
+    current["checkver"] = json!({ "github": "https://github.com/example/demo" });
+    world.manifest("local", "demo", &current);
+    world.ok(&["hold", "demo"]);
+
+    let parse = || -> Value {
+        serde_json::from_str(&world.ok(&["status", "--local", "--json"]).stdout).unwrap()
+    };
+    assert_eq!(
+        parse(),
+        json!([{
+            "name": "demo",
+            "installed": "1.0",
+            "latest": "1.0",
+            "outdated": false,
+            "missing_dependencies": [],
+            "held": true,
+            "release_notes": null,
+        }])
+    );
+
+    let mut next = demo_app(&world, "2.0");
+    next["checkver"] = json!({ "github": "https://github.com/example/demo" });
+    world.manifest("local", "demo", &next);
+    assert_eq!(
+        parse(),
+        json!([{
+            "name": "demo",
+            "installed": "1.0",
+            "latest": "2.0",
+            "outdated": true,
+            "missing_dependencies": [],
+            "held": true,
+            "release_notes": "https://github.com/example/demo/releases",
+        }])
+    );
+}
+
+#[test]
 fn status_links_to_the_release_notes() {
     let world = installed_demo();
     let mut manifest = demo_app(&world, "2.0");

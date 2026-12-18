@@ -52,8 +52,17 @@ pub fn run(ctx: &Ctx, local: bool, json: bool) -> Result<()> {
             .as_ref()
             .is_some_and(|l| version::is_newer(&l.version, app.version()));
         if outdated || !missing.is_empty() || app.info.hold || latest.is_none() {
-            let (latest, notes) =
-                latest.map_or((None, None), |l| (Some(l.version), l.release_notes));
+            let (latest, release_notes) = match latest {
+                Some(latest) => {
+                    let release_notes = if outdated {
+                        latest.release_notes()
+                    } else {
+                        None
+                    };
+                    (Some(latest.version), release_notes)
+                }
+                None => (None, None),
+            };
             rows.push(Row {
                 name: app.name.clone(),
                 installed: app.version().to_owned(),
@@ -61,7 +70,7 @@ pub fn run(ctx: &Ctx, local: bool, json: bool) -> Result<()> {
                 outdated,
                 missing_dependencies: missing,
                 held: app.info.hold,
-                release_notes: notes.filter(|_| outdated),
+                release_notes,
             });
         }
     }
