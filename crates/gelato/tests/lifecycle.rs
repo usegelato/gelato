@@ -141,6 +141,29 @@ fn update_replaces_in_place_and_keeps_persisted_data() {
 /// Batch installs and updates prune each successful app's outdated downloads but leave those of
 /// failed apps alone, keeping the replaced version for `rollback`.
 #[test]
+fn locked_cache_file_warns_without_failing_the_install() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let world = World::new();
+    world.manifest("local", "demo", &demo_app(&world, "1.0"));
+    let cache = world.root.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let _locked = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(cache.join("demo#0.5#abcdef0.zip"))
+        .unwrap();
+    let run = world.ok(&["install", "demo"]);
+    assert!(
+        run.stderr
+            .contains("couldn't prune cached downloads for 'demo'"),
+        "{run}"
+    );
+    assert!(run.stderr.contains("Installed 1 app"), "{run}");
+}
+
+#[test]
 fn a_batch_prunes_only_successful_apps_caches_and_keeps_rollback_files() {
     let world = World::new();
     let simple = |app: &str, version: &str| {

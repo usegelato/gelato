@@ -719,7 +719,7 @@ fn tar_path_key(pending: &std::collections::HashSet<String>, rel: &str) -> (Stri
         if !key.is_empty() {
             key.push('/');
         }
-        key.push_str(&part.to_lowercase());
+        key.push_str(&part.trim_end_matches(['.', ' ']).to_ascii_lowercase());
         conflict |= pending.contains(&key);
     }
     (key, conflict)
@@ -765,7 +765,9 @@ fn untar(reader: Box<dyn Read>, dest: &Path, extract_dir: Option<&str>) -> Resul
             };
             let path = safe_join(dest, &rel)?;
             let (key, conflict) = tar_path_key(&pending_files, &rel);
-            if conflict {
+            // Unicode casing and DOS short names can alias otherwise distinct keys.
+            let serialize = !rel.is_ascii() || rel.contains('~');
+            if conflict || serialize {
                 writers.flush()?;
                 pending_files.clear();
             }
@@ -782,7 +784,7 @@ fn untar(reader: Box<dyn Read>, dest: &Path, extract_dir: Option<&str>) -> Resul
                 }
                 writers.write_from(path.clone(), entry.size(), &mut entry)?;
                 pending_files.insert(key);
-                if pending_files.len() >= MAX_PENDING_TAR_FILES {
+                if serialize || pending_files.len() >= MAX_PENDING_TAR_FILES {
                     writers.flush()?;
                     pending_files.clear();
                 }
@@ -1190,7 +1192,7 @@ mod tests {
     }
 
     /// Tars stream their files to the writer pool; many small files all arrive and, on Windows,
-    /// later entries win even when their names differ only in case or in the extract_dir prefix.
+    /// later entries win even when their names differ only in case or in the `extract_dir` prefix.
     #[test]
     fn tars_extract_with_workers_and_last_duplicate_wins() {
         let mut builder = ::tar::Builder::new(Vec::new());
@@ -1219,6 +1221,14 @@ mod tests {
     }
 
     #[test]
+    fn tar_windows_aliases_conflict_before_dispatch() {
+        let pending = std::collections::HashSet::from([String::from("example.txt")]);
+        for alias in ["EXAMPLE.txt.", "example.txt ", "example.txt. /child"] {
+            assert!(tar_path_key(&pending, alias).1, "{alias}");
+        }
+    }
+
+    #[test]
     fn tar_duplicates_wait_for_queued_small_writes_before_inline_big_ones() {
         let big = vec![b'L'; (8 << 20) + 1];
         let bytes = tar_entries(&[
@@ -1235,9 +1245,10 @@ mod tests {
     /// would one after the other, or merge when the directory comes first.
     #[test]
     fn tar_directory_and_file_handling_matches_sequential_extraction() {
+        type Entry<'a> = (&'a str, ::tar::EntryType, &'a [u8]);
         let dir = ::tar::EntryType::Directory;
         let file = ::tar::EntryType::Regular;
-        let conflicting: [(&str, Vec<(&str, ::tar::EntryType, &[u8])>); 4] = [
+        let conflicting: [(&str, Vec<Entry<'_>>); 4] = [
             (
                 "file then directory",
                 vec![("a", file, b"x"), ("a/", dir, b"")],

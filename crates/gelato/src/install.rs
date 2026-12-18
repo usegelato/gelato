@@ -291,7 +291,7 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
     let planned: Vec<&Task> = ready.iter().map(|(task, _, _)| task).collect();
     let after = waits_for(&planned);
     let kept: Mutex<Vec<Option<Vec<String>>>> = Mutex::new(vec![None; ready.len()]);
-    let mut succeeded = download::fetch_with(
+    let succeeded = download::fetch_with(
         ctx.http()?,
         &ctx.layout.cache,
         &requests,
@@ -317,7 +317,7 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
         },
     );
     let plans = kept.into_inner().unwrap_or_else(PoisonError::into_inner);
-    prune_successful(ctx, &planned, &plans, &mut succeeded);
+    prune_successful(ctx, &planned, &plans);
     let done: Vec<Task> = ready
         .into_iter()
         .zip(succeeded)
@@ -336,39 +336,27 @@ pub fn run(ctx: &Ctx, tasks: Vec<Task>, options: Options) -> Result<usize> {
 /// (PowerShell, an installer), so a few at once overlap well without fighting over the CPU.
 const PARALLEL_INSTALLS: usize = 4;
 
-/// Prunes cached downloads for the apps that succeeded, with one cache listing for the whole
-/// batch. A prune failure fails its app, as it did when pruning happened inside `apply`.
-fn prune_successful(
-    ctx: &Ctx,
-    tasks: &[&Task],
-    plans: &[Option<Vec<String>>],
-    succeeded: &mut [bool],
-) {
-    if !succeeded.iter().any(|ok| *ok) {
+/// Cleanup runs after installation has committed. A cache error should not turn a successful
+/// install into a failure or prevent other apps from being pruned.
+fn prune_successful(ctx: &Ctx, tasks: &[&Task], plans: &[Option<Vec<String>>]) {
+    if plans.iter().all(Option::is_none) {
         return;
     }
-    match cache::list(&ctx.layout.cache) {
-        Ok(entries) => {
-            for (i, ok) in succeeded.iter_mut().enumerate() {
-                if !*ok {
-                    continue;
-                }
-                let task = tasks[i];
-                let keep = plans[i].as_deref().unwrap_or_default();
-                let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
-                if let Err(err) = cache::prune_from(&entries, &task.found.name, &keep) {
-                    *ok = report_failure(ctx, task, Err(err));
-                }
-            }
-        }
+    let entries = match cache::list(&ctx.layout.cache) {
+        Ok(entries) => entries,
         Err(err) => {
-            for (i, ok) in succeeded.iter_mut().enumerate() {
-                if !*ok {
-                    continue;
-                }
-                let task = tasks[i];
-                *ok = report_failure(ctx, task, Err(anyhow::anyhow!("{err:#}")));
-            }
+            output::warn(format!("couldn't list cached downloads: {err:#}"));
+            return;
+        }
+    };
+    for (task, plan) in tasks.iter().zip(plans) {
+        let Some(keep) = plan else { continue };
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        let name = &task.found.name;
+        if let Err(err) = cache::prune_from(&entries, name, &keep) {
+            output::warn(format!(
+                "couldn't prune cached downloads for '{name}': {err:#}"
+            ));
         }
     }
 }
